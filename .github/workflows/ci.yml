@@ -1,0 +1,41 @@
+name: ci
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+          cache: false
+
+      - name: Install build and test deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake pkg-config \
+            libfreetype6-dev libharfbuzz-dev libgl1-mesa-dev libssl-dev zlib1g-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
+            libxi-dev libxinerama-dev libwayland-dev wayland-protocols \
+            libxkbcommon-dev libxss-dev libxtst-dev \
+            xvfb x11-utils xclip imagemagick libxtst6 libgl1-mesa-dri fonts-dejavu-core
+
+      - name: Compiler and toolkit
+        run: ci/toolchain.sh /tmp/tc >> "$GITHUB_ENV"
+
+      - name: Unit tests
+        run: |
+          mkdir -p /tmp/unit
+          T=/tmp/unit test/run.sh
+
+      - name: Build
+        run: ./build.sh "$PWD/build/machin-sheets"
+
+      - name: Window tests
+        run: /usr/bin/python3 -I test/window.py build/machin-sheets

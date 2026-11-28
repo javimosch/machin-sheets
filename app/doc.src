@@ -1,0 +1,1199 @@
+// doc.src — the open document: the file as read (never changed in memory), the
+// changes on top of it, undo, and saving. No window calls: test/doc_test.src
+// runs all of it. One window holds one document.
+
+extern "c" {
+    header "stdio.h"
+    fn rename(string, string) i32
+}
+
+var ROWS_MAX = 20001      // a header row and 20,000
+var COLS_MAX = 26
+
+// ---- the file as read: set once ----
+var g_xml = bytes("")
+var g_sheet = Sheet{mem: 0, count: 0, rows: []Row{}, data_at: 0, data_close: 0, data_empty: false, prefix: ""}
+var g_sst = []string{}
+var g_dates = []bool{}
+var g_looks = []string{}
+var g_zip = bytes("")           // the workbook as a zip, unpacked again at each save
+var g_sheet_path = ""
+var g_masters = make(map[int]int)
+var g_path = ""                 // "" for a document not saved yet
+var g_is_csv = false
+var g_csv = CsvForm{sep: ",", crlf: false, bom: false, trailing: true, comma: false}
+// a CSV as read: fields not written the plain way keep their own text, and
+// each row keeps its number of fields
+var g_raw = make(map[int]string)
+var g_raw_width = make(map[int]int)
+var g_raw_rows = 0
+var g_raw_sep = ""
+var g_notes = []string{}        // what the user should know about this file
+var g_file_hash = ""            // of the file on disk as last read or written
+var g_backed_up = 0
+
+// ---- changes ----
+// key = row*100+col. A value is "n:12", "t:abc", "f:A1+1" or "c:" (cleared);
+// under key+STYLE_KEYS a style "bold:fmt", "x" keeping the file's. Undo step i
+// holds lines "key \t before \t after" ("" = as in the file), values escaped.
+// These maps are made at start-up, so they live outside any frame.
+var STYLE_KEYS = 1000000000
+// a column width is kept under key -col as "w:<pixels>"
+var DEFAULT_W = 112
+var MIN_W = 40
+var MAX_W = 600
+var g_widths = make(map[int]int)     // widths the file gives
+var MAX_CHANGE = 20000          // cells in one paste, clear or format
+var g_over = make(map[int]string)
+var g_undo = make(map[int]string)
+var g_undo_at = 0
+var g_undo_end = 0
+var g_rev = 0
+var g_saved_rev = 0
+var g_value_changes = 0         // values (not styles) differ from the file
+
+func key_of(r, c) { return r * 100 + c }
+func is_dirty() { return g_rev != g_saved_rev }
+
+func mini(a, b) { if a < b { return a }  return b }
+func maxi(a, b) { if a > b { return a }  return b }
+
+func file_ext(path) {
+    p := split(to_lower(path), ".")
+    return p[len(p) - 1]
+}
+func base_name(path) {
+    p := split(path, "/")
+    return p[len(p) - 1]
+}
+func dir_name(path) {
+    p := split(path, "/")
+    if len(p) < 2 { return "." }
+    d := substr(path, 0, len(path) - len(p[len(p) - 1]) - 1)
+    if d == "" { return "/" }
+    return d
+}
+
+// ---- opening ----
+// All of these return "" or why the file cannot be opened. They are called
+// once per window.
+func open_bytes(zip_bytes) {
+    es, err := unzip(zip_bytes)
+    if err != "" { return err }
+    if entry_index(es, "xl/workbook.xml") < 0 || entry_index(es, "xl/_rels/workbook.xml.rels") < 0 { return "this is not an Excel workbook" }
+    names, paths := sheet_list(es)
+    if len(paths) == 0 { return "the workbook has no sheet" }
+    k := entry_index(es, paths[0])
+    if k < 0 { return "the workbook's first sheet is missing" }
+    xml := es[k].data
+    sc := scan_sheet(xml)
+    if sc.data_at < 0 { return "the first sheet cannot be read" }
+    sst := []string{}
+    si := entry_index(es, "xl/sharedStrings.xml")
+    if si >= 0 { sst = shared_strings(es[si].data) }
+    i := 1
+    while i < len(sc.rows) {
+        if sc.rows[i].num <= sc.rows[i - 1].num { return "the rows of the first sheet are out of order" }
+        i = i + 1
+    }
+    i = 0
+    last_row := 0
+    last_col := 0
+    wide := false
+    while i < sc.count {
+        c := cell_at(sc, i)
+        // saving splices the file in place, which needs the cells in order
+        if c.row < last_row || (c.row == last_row && c.col <= last_col) { return "the cells of the first sheet are out of order" }
+        last_col = c.col
+        if c.col < 1 || c.row < 1 { return "the first sheet has a cell without a place" }
+        if c.kind == K_SHARED && c.v_at >= 0 {
+            n := int_in(xml, c.v_at, c.v_end)
+            if n < 0 || n >= len(sst) { return "the file is damaged (a text is missing)" }
+        }
+        last_row = c.row
+        if c.col > COLS_MAX { wide = true }
+        i = i + 1
+    }
+    notes := []string{}
+    if len(paths) > 1 { notes = append(notes, "Only the first of " + str(len(paths)) + " sheets is shown. The others are kept as they are.") }
+    if last_row > ROWS_MAX || wide { notes = append(notes, "This sheet is larger than Sheets shows (20,000 rows, columns A to Z). The rest is kept as it is.") }
+    charts := false
+    i = 0
+    while i < len(es) { if has_prefix(es[i].name, "xl/charts/") || has_prefix(es[i].name, "xl/pivotTables/") || has_prefix(es[i].name, "xl/vbaProject") { charts = true }  i = i + 1 }
+    if charts { notes = append(notes, "This file has charts, pivot tables or macros. Sheets does not show them and has not tested saving them: save a copy and check it.") }
+    if find_bytes(xml, 0, bytes("mergeCell ")) >= 0 { notes = append(notes, "This sheet has merged cells. Sheets shows them separately; they stay merged in the file, so check what you type inside them.") }
+    drawings := false
+    i = 0
+    while i < len(es) { if has_prefix(es[i].name, "xl/drawings/") && has_suffix(es[i].name, ".xml") && !has_prefix(es[i].name, "xl/drawings/vml") { drawings = true }  if has_prefix(es[i].name, "xl/media/") { drawings = true }  i = i + 1 }
+    if drawings && !charts { notes = append(notes, "This file has pictures or drawings. Sheets does not show them and has not tested saving them: save a copy and check it.") }
+    st := entry_index(es, "xl/styles.xml")
+    dates := []bool{}
+    looks := []string{}
+    if st >= 0 {
+        dates = date_styles(es[st].data)
+        sb := read_styles(es[st].data)
+        i = 0
+        while i < len(sb.xfs) { looks = append(looks, style_look(sb, i))  i = i + 1 }
+    }
+    // each assignment to a global copies once, out of the caller's arena
+    g_xml = xml
+    g_sheet_path = paths[0]
+    g_sst = sst
+    g_dates = dates
+    g_looks = looks
+    g_notes = notes
+    g_zip = zip_bytes
+    g_sheet = sc
+    ms := masters(g_sheet)
+    for mk, mv := range ms { g_masters[mk] = mv }
+    read_widths(g_xml)
+    return ""
+}
+
+func open_new() {
+    g_path = ""
+    return open_bytes(zipup(new_parts("<sheetData></sheetData>")))
+}
+
+// sep "" and comma -1 mean "as detected"
+var g_force_sep = ""
+var g_force_comma = -1
+
+// how a CSV will be read, and its first rows, for the preview
+func csv_peek(path, sep) (rows, used_sep, comma) {
+    whole, _ := csv_decode(read_file_bytes(path))
+    text, form := csv_read_form(whole)
+    used_sep = form.sep
+    if sep != "" { used_sep = sep }
+    all := csv_parse(substr(text, 0, mini(len(text), 20000)), used_sep)
+    rows = []CsvRow{}
+    commas := 0
+    points := 0
+    i := 0
+    while i < len(all) && i < 200 {
+        j := 0
+        while j < len(all[i].cells) {
+            v := all[i].cells[j]
+            if comma_number(v) { commas = commas + 1 } else if plain_number(v) && index(v, ".") >= 0 { points = points + 1 }
+            j = j + 1
+        }
+        if i < 6 { rows = append(rows, all[i]) }
+        i = i + 1
+    }
+    comma = used_sep != "," && commas > points
+}
+
+func csv_decode(raw) (text, latin) {
+    latin = !valid_utf8(raw)
+    if latin { text = from_cp1252(raw) } else { text = bytes_str(raw) }
+}
+
+func clear_raw() {
+    old := []int{}
+    for k, v := range g_raw { old = append(old, k) }
+    i := 0
+    while i < len(old) { delete(g_raw, old[i])  i = i + 1 }
+    r := 1
+    while r <= g_raw_rows { delete(g_raw_width, r)  r = r + 1 }
+    g_raw_rows = 0
+    g_raw_sep = ""
+}
+
+func open_path(path) {
+    if file_size(path) < 0 { return "the file does not exist" }
+    if is_dir(path) { return "that is a folder" }
+    if file_size(path) > 67108864 { return "the file is too large" }
+    raw := read_file_bytes(path)
+    ext := file_ext(path)
+    err := ""
+    if ext == "csv" || ext == "tsv" || ext == "txt" {
+        if len(bytes(bytes_str(raw))) != len(raw) { return "this is not a text file" }
+        whole, latin := csv_decode(raw)
+        text, form := csv_read_form(whole)
+        form.latin = latin
+        if g_force_sep != "" { form.sep = g_force_sep }
+        rows := csv_parse(text, form.sep)
+        if len(rows) > ROWS_MAX { return "the CSV has more than 20,000 rows" }
+        widest := 0
+        comma := 0
+        point := 0
+        i := 0
+        while i < len(rows) {
+            if len(rows[i].cells) > widest { widest = len(rows[i].cells) }
+            j := 0
+            while j < len(rows[i].cells) {
+                v := rows[i].cells[j]
+                if comma_number(v) { comma = comma + 1 } else if plain_number(v) && index(v, ".") >= 0 { point = point + 1 }
+                j = j + 1
+            }
+            i = i + 1
+        }
+        if widest > COLS_MAX { return "the CSV has more than 26 columns" }
+        form.comma = form.sep != "," && comma > point
+        if g_force_comma >= 0 { form.comma = g_force_comma == 1 }
+        err = open_bytes(zipup(new_parts(csv_sheet_data(rows, form.comma))))
+        if err == "" {
+            g_is_csv = true
+            g_csv = form
+            clear_raw()
+            i = 0
+            while i < len(rows) {
+                g_raw_width[i + 1] = len(rows[i].cells)
+                j := 0
+                while j < len(rows[i].cells) {
+                    if rows[i].raw[j] != csv_quote(rows[i].cells[j], form.sep) { g_raw[key_of(i + 1, j + 1)] = rows[i].raw[j] }
+                    j = j + 1
+                }
+                i = i + 1
+            }
+            g_raw_rows = len(rows)
+            g_raw_sep = form.sep
+        }
+    } else if ext == "xlsx" || ext == "xlsm" {
+        if ext == "xlsm" { return "files with macros (.xlsm) are not supported" }
+        err = open_bytes(raw)
+    } else {
+        return "Sheets opens .xlsx and .csv files"
+    }
+    if err == "" {
+        g_path = path
+        g_file_hash = to_hex(sha256_bytes(raw))
+    }
+    return err
+}
+
+// ---- reading cells ----
+func base_index(r, c) {
+    i := lower_bound(g_sheet, r, c)
+    if i < g_sheet.count {
+        x := cell_at(g_sheet, i)
+        if x.row == r && x.col == c { return i }
+    }
+    return -1
+}
+
+func unesc_value(s) {
+    if index(s, "\\") < 0 { return s }
+    out := []string{}
+    b := bytes(s)
+    i := 0
+    from := 0
+    while i < len(b) {
+        if byte_at(b, i) == 92 && i + 1 < len(b) {
+            out = append(out, bytes_str(bytes_sub(b, from, i)))
+            c := byte_at(b, i + 1)
+            if c == 110 { out = append(out, "\n") } else if c == 116 { out = append(out, "\t") } else { out = append(out, "\\") }
+            i = i + 2
+            from = i
+            continue
+        }
+        i = i + 1
+    }
+    out = append(out, bytes_str(bytes_sub(b, from, len(b))))
+    return join(out, "")
+}
+
+// what is stored in a cell: kind "" (nothing), n, d (a date, as its serial
+// number), t, b, e or f (the formula without "=")
+func cell_input(r, c) (kind, body) {
+    kind = ""
+    body = ""
+    k := key_of(r, c)
+    if has(g_over, k) {
+        v := g_over[k]
+        kind = substr(v, 0, 1)
+        body = unesc_value(substr(v, 2, len(v)))
+        if kind == "c" { kind = ""  body = "" }
+        return
+    }
+    i := base_index(r, c)
+    if i < 0 { return }
+    x := cell_at(g_sheet, i)
+    if has_formula(x) { kind = "f"  body = formula_of(g_xml, g_sheet, g_masters, i)  return }
+    if x.kind == K_SHARED { if x.v_at >= 0 { kind = "t"  body = g_sst[int_in(g_xml, x.v_at, x.v_end)] }  return }
+    if x.kind == K_INLINE { kind = "t"  body = inline_text(g_xml, x)  return }
+    if x.v_at < 0 { return }
+    body = value_text(g_xml, x)
+    if x.kind == K_STR { kind = "t" } else if x.kind == K_BOOL { kind = "b" } else if x.kind == K_ERR { kind = "e" } else {
+        kind = "n"
+        if x.style < len(g_dates) && g_dates[x.style] { kind = "d" }
+    }
+}
+
+// the result the file stored for a formula, if it is still trustworthy: only
+// while no value has changed. Used for formulas Sheets cannot calculate.
+func stored_result(r, c) (text, ok) {
+    text = ""
+    ok = false
+    if g_value_changes > 0 || has(g_over, key_of(r, c)) { return }
+    i := base_index(r, c)
+    if i < 0 { return }
+    x := cell_at(g_sheet, i)
+    if x.v_at < 0 { return }
+    if x.kind == K_SHARED { return }
+    text = value_text(g_xml, x)
+    ok = true
+}
+
+// the cell's value as the user reads it, before number formats
+func shown_text(r, c) {
+    kind, body := cell_input(r, c)
+    if kind == "f" {
+        v := formula_value(r, c)
+        if v.kind == V_ERR {
+            if v.text == "#NAME?" || v.text == "#REF!" || v.text == "#ERROR!" {
+                kept, ok := stored_result(r, c)
+                if ok { return kept }
+            }
+            return v.text
+        }
+        return to_text(v)
+    }
+    if kind == "d" { return iso_date(int(floor(parse_float(body))) - 25569) }
+    if kind == "n" && base_index(r, c) < 0 { return body }
+    if kind == "b" { if body == "1" { return "TRUE" }  return "FALSE" }
+    return body
+}
+
+// what editing the cell starts from
+func edit_value(r, c) {
+    kind, body := cell_input(r, c)
+    if kind == "f" { return "=" + body }
+    _, fmt := cell_look(r, c)
+    if kind == "d" || (kind == "n" && fmt == "date") {
+        d := formatted(shown_text(r, c), "date")
+        if len(split(d, "/")) == 3 { return d }
+    }
+    return shown_text(r, c)
+}
+
+// ---- looks ----
+func cell_look(r, c) (bold, fmt) {
+    bold = "0"
+    fmt = "plain"
+    i := base_index(r, c)
+    st := 0
+    if i >= 0 { st = cell_at(g_sheet, i).style }
+    if st >= 0 && st < len(g_looks) {
+        p := split(g_looks[st], ":")
+        bold = p[0]
+        fmt = p[1]
+    }
+    k := key_of(r, c) + STYLE_KEYS
+    if has(g_over, k) {
+        q := split(g_over[k], ":")
+        if q[0] != "x" { bold = q[0] }
+        if q[1] != "x" { fmt = q[1] }
+    }
+}
+
+// 1234.5 -> "1 234,50"
+func two_places(x) {
+    neg := x < 0.0
+    if neg { x = 0.0 - x }
+    if x > 9000000000000000.0 { return general(x) }
+    cents := int(floor(x * 100.0 + 0.5000001))
+    whole := str(cents / 100)
+    grouped := ""
+    while len(whole) > 3 {
+        grouped = " " + substr(whole, len(whole) - 3, len(whole)) + grouped
+        whole = substr(whole, 0, len(whole) - 3)
+    }
+    f := str(cents % 100)
+    if len(f) < 2 { f = "0" + f }
+    out := whole + grouped + "," + f
+    if neg && cents != 0 { out = "-" + out }
+    return out
+}
+
+// days since 1970 for yyyy-mm-dd
+func days_of(y, m, d) {
+    if m <= 2 { y = y - 1 }
+    era := y / 400
+    yoe := y - era * 400
+    mp := m - 3
+    if m <= 2 { mp = m + 9 }
+    doy := (153 * mp + 2) / 5 + d - 1
+    doe := yoe * 365 + yoe / 4 - yoe / 100 + doy
+    return era * 146097 + doe - 719468
+}
+
+// "28/11/2026" or "2026-11-28" -> the spreadsheet's day number, ok when valid
+func date_serial(s) (serial, ok) {
+    serial = 0
+    ok = false
+    y := 0
+    m := 0
+    d := 0
+    p := split(s, "/")
+    q := split(s, "-")
+    if len(p) == 3 && len(p[2]) == 4 { d = parse_int(p[0])  m = parse_int(p[1])  y = parse_int(p[2]) } else if len(q) == 3 && len(q[0]) == 4 { y = parse_int(q[0])  m = parse_int(q[1])  d = parse_int(q[2]) } else { return }
+    if y < 1901 || y > 2999 || m < 1 || m > 12 || d < 1 || d > 31 { return }
+    serial = days_of(y, m, d) + 25569
+    // 31 February and friends do not survive the round trip
+    back := iso_date(serial - 25569)
+    r := split(back, "-")
+    if parse_int(r[1]) != m || parse_int(r[2]) != d { return }
+    ok = true
+}
+
+func formatted(raw, fmt) {
+    if fmt == "num" || fmt == "eur" {
+        if !plain_number(raw) { return raw }
+        out := two_places(parse_float(raw))
+        if fmt == "eur" { out = out + " €" }
+        return out
+    }
+    if fmt == "date" {
+        d := raw
+        if plain_number(raw) && parse_float(raw) > 60.0 && parse_float(raw) < 200000.0 { d = iso_date(int(floor(parse_float(raw))) - 25569) }
+        p := split(d, "-")
+        if len(p) == 3 && len(p[0]) == 4 { return p[2] + "/" + p[1] + "/" + p[0] }
+    }
+    return raw
+}
+
+// what the grid draws, and whether to align it right
+func display_cell(r, c) (text, right_side, bold) {
+    b, fmt := cell_look(r, c)
+    bold = b == "1"
+    kind, body := cell_input(r, c)
+    raw := shown_text(r, c)
+    right_side = kind == "n" || kind == "d" || (kind == "f" && plain_number(raw))
+    if kind == "d" && fmt == "plain" { fmt = "date" }
+    text = formatted(raw, fmt)
+}
+
+// ---- column widths ----
+func col_width(c) {
+    if has(g_over, 0 - c) {
+        v := g_over[0 - c]
+        return parse_int(substr(v, 2, len(v)))
+    }
+    if has(g_widths, c) { return g_widths[c] }
+    return DEFAULT_W
+}
+
+func set_width(c, px) {
+    px = maxi(MIN_W, mini(MAX_W, px))
+    if px == col_width(c) { return }
+    apply_step([]string{line_for(0 - c, "w:" + str(px))})
+}
+
+// the sheet XML with the changed widths in its <cols>; every other column
+// setting of the file is kept
+func with_widths(sheet) {
+    any := false
+    c := 1
+    while c <= COLS_MAX { if has(g_over, 0 - c) { any = true }  c = c + 1 }
+    if !any { return sheet }
+    at := find_bytes(sheet, 0, bytes("<" + g_sheet.prefix + "sheetData"))
+    if at < 0 { return sheet }
+    head := bytes_str(bytes_sub(sheet, 0, at))
+    tail := bytes_sub(sheet, at, len(sheet))
+    p := g_sheet.prefix
+    open_ := "<" + p + "cols>"
+    close_ := "</" + p + "cols>"
+    a := index(head, open_)
+    old := ""
+    before := head
+    after := ""
+    if a >= 0 {
+        z := index(head, close_)
+        old = substr(head, a + len(open_), z)
+        before = substr(head, 0, a)
+        after = substr(head, z + len(close_), len(head))
+    }
+    out := []string{}
+    done := make(map[int]int)
+    items := split(old, "<" + p + "col ")
+    i := 1
+    while i < len(items) {
+        el := "<" + p + "col " + items[i]
+        eb := bytes(el)
+        t := next_tag(eb, 0)
+        lo := parse_int(attr(eb, t, "min"))
+        hi := parse_int(attr(eb, t, "max"))
+        // split the range around each changed column
+        from := lo
+        c = lo
+        while c <= hi && c <= COLS_MAX {
+            if has(g_over, 0 - c) {
+                if c > from { out = append(out, set_attr(set_attr(el, "min", str(from)), "max", str(c - 1))) }
+                one := set_attr(set_attr(el, "min", str(c)), "max", str(c))
+                out = append(out, set_attr(set_attr(one, "width", width_units(col_width(c))), "customWidth", "1"))
+                done[c] = 1
+                from = c + 1
+            }
+            c = c + 1
+        }
+        if from <= hi { out = append(out, set_attr(set_attr(el, "min", str(from)), "max", str(hi))) }
+        i = i + 1
+    }
+    c = 1
+    while c <= COLS_MAX {
+        if has(g_over, 0 - c) && !has(done, c) { out = append(out, "<" + p + "col min=\"" + str(c) + "\" max=\"" + str(c) + "\" width=\"" + width_units(col_width(c)) + "\" customWidth=\"1\"/>") }
+        c = c + 1
+    }
+    // the schema wants them in column order
+    sorted := []string{}
+    c = 1
+    while c <= 16384 && len(sorted) < len(out) {
+        i = 0
+        while i < len(out) {
+            eb := bytes(out[i])
+            if parse_int(attr(eb, next_tag(eb, 0), "min")) == c { sorted = append(sorted, out[i]) }
+            i = i + 1
+        }
+        c = c + 1
+    }
+    return bytes_concat(bytes(before + open_ + join(sorted, "") + close_ + after), tail)
+}
+
+// spreadsheet widths count characters of about 7 pixels
+func width_units(px) { return general(float(px - 5) / 7.0) }
+
+func read_widths(sheet) {
+    n_col := name_code("col")
+    pos := 0
+    while true {
+        t := next_tag(sheet, pos)
+        if t.at < 0 { return }
+        pos = t.end_
+        if t.name == name_code("sheetData") { return }
+        if t.name == n_col && !t.closing {
+            lo := parse_int(attr(sheet, t, "min"))
+            hi := parse_int(attr(sheet, t, "max"))
+            w := attr(sheet, t, "width")
+            if w == "" { continue }
+            px := maxi(MIN_W, mini(MAX_W, int(parse_float(w) * 7.0 + 5.5)))
+            c := lo
+            while c <= hi && c <= COLS_MAX { if c >= 1 { g_widths[c] = px }  c = c + 1 }
+        }
+    }
+}
+
+// ---- changing ----
+// what the user typed -> a stored value. A leading zero or an exponent is a
+// code and stays text; a date or a decimal comma is understood.
+func encode_input(s) {
+    if s == "" { return "c:" }
+    if has_prefix(s, "=") && len(s) > 1 { return "f:" + esc_out(substr(s, 1, len(s))) }
+    if plain_number(s) { return "n:" + s }
+    if comma_number(s) && !(g_is_csv && !g_csv.comma) { return "n:" + replace(s, ",", ".") }
+    return "t:" + esc_out(s)
+}
+
+func over_get(k) { if has(g_over, k) { return g_over[k] }  return "" }
+
+func over_set(k, v) { if v == "" { delete(g_over, k) } else { g_over[k] = v } }
+
+func esc_step(v) { return replace(v, "\t", "\\t") }
+
+func recount_values() {
+    n := 0
+    for k, v := range g_over { if k > 0 && k < STYLE_KEYS { n = n + 1 } }
+    g_value_changes = n
+}
+
+func replay(step, backwards) {
+    lines := split(g_undo[step], "\n")
+    i := 0
+    while i < len(lines) {
+        p := split(lines[i], "\t")
+        if len(p) == 3 {
+            v := p[2]
+            if backwards { v = p[1] }
+            over_set(parse_int(p[0]), v)
+        }
+        i = i + 1
+    }
+    g_rev = g_rev + 1
+    cache_clear()
+    recount_values()
+}
+
+// one undo step from lines "key\tbefore\tafter"
+func apply_step(lines) {
+    if len(lines) == 0 { return }
+    g_undo[g_undo_at] = join(lines, "\n")
+    g_undo_at = g_undo_at + 1
+    i := g_undo_at
+    while i < g_undo_end { delete(g_undo, i)  i = i + 1 }
+    g_undo_end = g_undo_at
+    replay(g_undo_at - 1, false)
+}
+
+func line_for(k, after) { return str(k) + "\t" + esc_step(over_get(k)) + "\t" + esc_step(after) }
+func change(r, c, input) { return line_for(key_of(r, c), encode_input(input)) }
+
+// "28/11/2026" and "12,50 €" are what people type. In a workbook they become
+// a date or a number with that format; in a CSV they stay as typed.
+func typed_lines(r, c, input) {
+    if !g_is_csv {
+        t := trim(input)
+        look := ""
+        value := ""
+        serial, ok := date_serial(t)
+        if ok { look = "date"  value = str(serial) }
+        euro := utf8_of(8364)
+        if has_suffix(t, euro) {
+            n := trim(substr(t, 0, len(t) - len(euro)))
+            n = replace(n, " ", "")
+            if comma_number(n) { n = replace(n, ",", ".") }
+            if plain_number(n) { look = "eur"  value = n }
+        }
+        if look != "" {
+            k := key_of(r, c) + STYLE_KEYS
+            cur := over_get(k)
+            b := "x"
+            if cur != "" { b = split(cur, ":")[0] }
+            return []string{line_for(key_of(r, c), "n:" + value), line_for(k, b + ":" + look)}
+        }
+    }
+    return []string{change(r, c, input)}
+}
+
+func set_cell(r, c, input) {
+    if input == edit_value(r, c) { return }
+    apply_step(typed_lines(r, c, input))
+}
+
+func can_undo() { return g_undo_at > 0 }
+func can_redo() { return g_undo_at < g_undo_end }
+func undo() { if can_undo() { g_undo_at = g_undo_at - 1  replay(g_undo_at, true) } }
+func redo() { if can_redo() { replay(g_undo_at, false)  g_undo_at = g_undo_at + 1 } }
+
+func area_cells(r1, c1, r2, c2) { return (r2 - r1 + 1) * (c2 - c1 + 1) }
+
+func clear_area(r1, c1, r2, c2) {
+    if area_cells(r1, c1, r2, c2) > MAX_CHANGE { return "Select fewer cells (20,000 at most)" }
+    step := []string{}
+    r := r1
+    while r <= r2 {
+        c := c1
+        while c <= c2 {
+            kind, _ := cell_input(r, c)
+            if kind != "" { step = append(step, change(r, c, "")) }
+            c = c + 1
+        }
+        r = r + 1
+    }
+    apply_step(step)
+    return ""
+}
+
+// ---- copy and paste ----
+// The clipboard gets what the cells show, for other programs. What was copied
+// is also kept here: pasting it back moves formula references with it.
+var g_clip_text = ""
+var g_clip_row = 0
+var g_clip_col = 0
+var g_clip_cells = make(map[int]string)      // offset row*100+col -> stored value
+var g_clip_n = 0
+var g_clip_rows = 0
+var g_clip_cols = 0
+
+// -> the text for the system clipboard, "" if the area is too large
+func copy_area(r1, c1, r2, c2) {
+    if area_cells(r1, c1, r2, c2) > MAX_CHANGE { return "" }
+    i := 0
+    while i < g_clip_rows {
+        j := 0
+        while j < g_clip_cols { delete(g_clip_cells, i * 100 + j)  j = j + 1 }
+        i = i + 1
+    }
+    out := []string{}
+    r := r1
+    while r <= r2 {
+        line := []string{}
+        c := c1
+        while c <= c2 {
+            line = append(line, replace(replace(shown_text(r, c), "\t", " "), "\n", " "))
+            kind, body := cell_input(r, c)
+            v := ""
+            if kind == "n" || kind == "d" { v = "n:" + body } else if kind == "t" { v = "t:" + esc_out(body) } else if kind == "f" { v = "f:" + esc_out(body) } else if kind == "b" || kind == "e" { v = "t:" + esc_out(shown_text(r, c)) }
+            g_clip_cells[(r - r1) * 100 + (c - c1)] = v
+            c = c + 1
+        }
+        out = append(out, join(line, "\t"))
+        r = r + 1
+    }
+    text := join(out, "\n")
+    g_clip_text = text
+    g_clip_row = r1
+    g_clip_col = c1
+    g_clip_rows = r2 - r1 + 1
+    g_clip_cols = c2 - c1 + 1
+    return text
+}
+
+// paste `clip` with its top left at (r0, c0). -> a message, and the size pasted
+func paste_at(r0, c0, clip) (msg, rows_, cols_) {
+    msg = ""
+    rows_ = 0
+    cols_ = 0
+    clip = replace(clip, "\r", "")
+    if clip == "" { msg = "Nothing to paste"  return }
+    own := g_clip_rows > 0 && clip == g_clip_text
+    step := []string{}
+    cut_off := false
+    if own {
+        if g_clip_rows * g_clip_cols > MAX_CHANGE { msg = "Too much to paste at once"  return }
+        i := 0
+        while i < g_clip_rows {
+            j := 0
+            while j < g_clip_cols {
+                r := r0 + i
+                c := c0 + j
+                if r > ROWS_MAX || c > COLS_MAX { cut_off = true } else {
+                    v := g_clip_cells[i * 100 + j]
+                    if has_prefix(v, "f:") { v = "f:" + esc_out(shift_formula(unesc_value(substr(v, 2, len(v))), r0 - g_clip_row, c0 - g_clip_col)) }
+                    if v == "" { v = "c:" }
+                    kind, _ := cell_input(r, c)
+                    if !(v == "c:" && kind == "") { step = append(step, line_for(key_of(r, c), v)) }
+                }
+                j = j + 1
+            }
+            i = i + 1
+        }
+        rows_ = g_clip_rows
+        cols_ = g_clip_cols
+    } else {
+        lines := split(clip, "\n")
+        n := len(lines)
+        if n > 1 && lines[n - 1] == "" { n = n - 1 }
+        total := 0
+        i := 0
+        while i < n && total <= MAX_CHANGE { total = total + len(split(lines[i], "\t"))  i = i + 1 }
+        if total > MAX_CHANGE { msg = "Too much to paste at once (20,000 cells at most)"  return }
+        i = 0
+        while i < n {
+            parts := split(lines[i], "\t")
+            if len(parts) > cols_ { cols_ = len(parts) }
+            j := 0
+            while j < len(parts) {
+                r := r0 + i
+                c := c0 + j
+                if r > ROWS_MAX || c > COLS_MAX { cut_off = true } else {
+                    // text from another program is data: it is never run as a formula
+                    v := encode_input(parts[j])
+                    if has_prefix(v, "f:") { v = "t:" + esc_out(parts[j]) }
+                    step = append(step, line_for(key_of(r, c), v))
+                }
+                j = j + 1
+            }
+            i = i + 1
+        }
+        rows_ = n
+    }
+    apply_step(step)
+    if cut_off { msg = "Some of it did not fit and was left out" }
+}
+
+// toggle bold ("bold") or a format (num, eur, date): off if every cell has it
+func format_area(r1, c1, r2, c2, what) {
+    if area_cells(r1, c1, r2, c2) > MAX_CHANGE { return "Select fewer cells (20,000 at most)" }
+    all := true
+    r := r1
+    while r <= r2 {
+        c := c1
+        while c <= c2 {
+            b, f := cell_look(r, c)
+            if what == "bold" { if b != "1" { all = false } } else if f != what { all = false }
+            c = c + 1
+        }
+        r = r + 1
+    }
+    step := []string{}
+    r = r1
+    while r <= r2 {
+        c := c1
+        while c <= c2 {
+            k := key_of(r, c) + STYLE_KEYS
+            cur := over_get(k)
+            p := []string{"x", "x"}
+            if cur != "" { p = split(cur, ":") }
+            b := p[0]
+            f := p[1]
+            if what == "bold" { if all { b = "0" } else { b = "1" } } else { if all { f = "plain" } else { f = what } }
+            step = append(step, line_for(k, b + ":" + f))
+            c = c + 1
+        }
+        r = r + 1
+    }
+    apply_step(step)
+    return ""
+}
+
+// a total under each selected column; for one cell, of the numbers above it.
+// -> a message, and the row the total went to (0 if none)
+func sum_area(r1, c1, r2, c2) (msg, row_) {
+    msg = ""
+    row_ = 0
+    if r1 == r2 && c1 == c2 {
+        r := r1 - 1
+        while r >= 1 && plain_number(shown_text(r, c1)) { r = r - 1 }
+        if r == r1 - 1 { msg = "No numbers above to add up"  return }
+        set_cell(r1, c1, "=SUM(" + col_name(c1) + str(r + 1) + ":" + col_name(c1) + str(r1 - 1) + ")")
+        row_ = r1
+        return
+    }
+    if r2 >= ROWS_MAX { msg = "No room below for a total"  return }
+    step := []string{}
+    c := c1
+    while c <= c2 {
+        kind, _ := cell_input(r2 + 1, c)
+        if kind != "" { msg = "The row below is not empty"  return }
+        step = append(step, change(r2 + 1, c, "=SUM(" + col_name(c) + str(r1) + ":" + col_name(c) + str(r2) + ")"))
+        c = c + 1
+    }
+    apply_step(step)
+    row_ = r2 + 1
+}
+
+func selection_summary(r1, c1, r2, c2) {
+    n := area_cells(r1, c1, r2, c2)
+    if n < 2 { return "" }
+    if n > MAX_CHANGE { return str(n) + " cells selected" }
+    count := 0
+    total := 0.0
+    r := r1
+    while r <= r2 {
+        c := c1
+        while c <= c2 {
+            v := shown_text(r, c)
+            if plain_number(v) { count = count + 1  total = total + parse_float(v) }
+            c = c + 1
+        }
+        r = r + 1
+    }
+    out := str(n) + " cells selected"
+    if count > 0 { out = out + "      Sum " + two_places(total) + "      Average " + two_places(total / float(count)) }
+    return out
+}
+
+// the next cell after (r, c), row by row, whose text contains q
+func find_next(q, r, c) (fr, fc) {
+    fr = 0
+    fc = 0
+    needle := to_lower(q)
+    pos := (r - 1) * COLS_MAX + c
+    n := ROWS_MAX * COLS_MAX
+    i := 0
+    while i < n && fr == 0 {
+        arena {
+            end_ := i + 2000
+            while i < end_ && i < n && fr == 0 {
+                at := (pos + i) % n
+                rr := at / COLS_MAX + 1
+                cc := at % COLS_MAX + 1
+                kind, _ := cell_input(rr, cc)
+                if kind != "" {
+                    shown, _, _ := display_cell(rr, cc)
+                    if index(to_lower(shown), needle) >= 0 || index(to_lower(shown_text(rr, cc)), needle) >= 0 { fr = rr  fc = cc }
+                }
+                i = i + 1
+            }
+        }
+    }
+}
+
+// ---- saving ----
+// calcChain.xml lists formula cells in Excel's order; a stale one makes Excel
+// report damage, and it is rebuilt when missing
+func drop_calc_chain(es) {
+    out := []Entry{}
+    i := 0
+    while i < len(es) {
+        e := es[i]
+        if e.name == "xl/calcChain.xml" { i = i + 1  continue }
+        if e.name == "[Content_Types].xml" || e.name == "xl/_rels/workbook.xml.rels" {
+            s := bytes_str(e.data)
+            k := index(s, "calcChain.xml")
+            if k >= 0 {
+                a := k
+                while a > 0 && substr(s, a, a + 1) != "<" { a = a - 1 }
+                rest := substr(s, k, len(s))
+                z := k + index(rest, "/>") + 2
+                e = Entry{name: e.name, data: bytes(substr(s, 0, a) + substr(s, z, len(s)))}
+            }
+        }
+        out = append(out, e)
+        i = i + 1
+    }
+    return out
+}
+
+// the workbook with every change in it, as zip bytes. err "" on success.
+func build_xlsx() (out, err) {
+    err = ""
+    out = bytes("")
+    parts, uerr := unzip(g_zip)
+    if uerr != "" { err = uerr  return }
+    si := entry_index(parts, "xl/styles.xml")
+    book := StyleBook{xml: "", prefix: "", fonts: []string{}, xfs: []string{}, codes: []string{}, ids: []int{}, font_of: []int{}, new_fonts: []string{}, new_xfs: []string{}, euro_id: 0, add_euro: false}
+    if si >= 0 { book = read_styles(parts[si].data) }
+    seen := make(map[int]int)
+    edits := []Edit{}
+    values := 0
+    for key_, v0 := range g_over {
+        if key_ < 0 { continue }
+        ck := key_
+        if ck >= STYLE_KEYS { ck = ck - STYLE_KEYS }
+        if has(seen, ck) { continue }
+        seen[ck] = 1
+        r := ck / 100
+        c := ck % 100
+        at := base_index(r, c)
+        op := "style"
+        val := ""
+        if has(g_over, ck) {
+            v := g_over[ck]
+            op = "text"
+            if has_prefix(v, "n:") { op = "number" } else if has_prefix(v, "f:") { op = "formula" } else if has_prefix(v, "c:") { op = "clear" }
+            val = unesc_value(substr(v, 2, len(v)))
+            values = values + 1
+        }
+        style := -1
+        if has(g_over, ck + STYLE_KEYS) && si >= 0 && len(book.xfs) > 0 {
+            look := split(g_over[ck + STYLE_KEYS], ":")
+            base := 0
+            if at >= 0 { base = cell_at(g_sheet, at).style }
+            idx, nb := derive_style(book, base, look[0], look[1])
+            book = nb
+            style = idx
+        }
+        if op == "clear" && at < 0 && style < 0 { continue }
+        if op == "style" && style < 0 { continue }
+        edits = append(edits, Edit{ref: col_name(c) + str(r), op: op, val: val, col: c, row: r, style: style})
+    }
+    // a stored result may be stale after any value change: drop them all
+    drop := values > 0
+    names, paths := sheet_list(parts)
+    es := []Entry{}
+    i := 0
+    while i < len(parts) {
+        e := parts[i]
+        if e.name == g_sheet_path { e = Entry{name: e.name, data: with_widths(edit_scanned(g_xml, g_sheet, edits, drop))} } else if e.name == "xl/styles.xml" && len(book.new_xfs) > 0 { e = Entry{name: e.name, data: styles_xml(book)} } else if drop && e.name == "xl/workbook.xml" { e = Entry{name: e.name, data: force_recalc(e.data)} } else if drop {
+            j := 0
+            while j < len(paths) {
+                if e.name == paths[j] && any_formula(e.data) { e = Entry{name: e.name, data: edit_sheet(parts[i].data, []Edit{}, true)} }
+                j = j + 1
+            }
+        }
+        es = append(es, e)
+        i = i + 1
+    }
+    if drop { es = drop_calc_chain(es) }
+    out = zipup(es)
+}
+
+// the shown sheet as CSV text, in the form it was read
+func build_csv(form) {
+    last_r := 0
+    last_c := 0
+    i := 0
+    while i < g_sheet.count {
+        x := cell_at(g_sheet, i)
+        kind, _ := cell_input(x.row, x.col)
+        if kind != "" && x.col <= COLS_MAX { last_r = maxi(last_r, x.row)  last_c = maxi(last_c, x.col) }
+        i = i + 1
+    }
+    for k, v := range g_over {
+        if k > 0 && k < STYLE_KEYS && !has_prefix(v, "c:") { last_r = maxi(last_r, k / 100)  last_c = maxi(last_c, k % 100) }
+    }
+    // as read: the same rows, each with the same number of fields
+    same := g_raw_sep != "" && form.sep == g_raw_sep
+    rows_ := last_r
+    wide := make(map[int]int)       // row -> last column with an edit
+    if same {
+        rows_ = maxi(last_r, g_raw_rows)
+        for k, v := range g_over {
+            if k > 0 && k < STYLE_KEYS && !has_prefix(v, "c:") {
+                r0 := k / 100
+                if !has(wide, r0) || wide[r0] < k % 100 { wide[r0] = k % 100 }
+            }
+        }
+    }
+    lines := []string{}
+    r := 1
+    while r <= rows_ {
+        cols := []string{}
+        n := last_c
+        if same && has(g_raw_width, r) {
+            n = g_raw_width[r]
+            if has(wide, r) { n = maxi(n, wide[r]) }
+        }
+        c := 1
+        while c <= n {
+            k := key_of(r, c)
+            if same && has(g_raw, k) && !has(g_over, k) {
+                cols = append(cols, g_raw[k])
+                c = c + 1
+                continue
+            }
+            kind, body := cell_input(r, c)
+            v := ""
+            if kind == "n" { v = body  if form.comma { v = replace(v, ".", ",") } } else if kind == "t" { v = body } else if kind != "" {
+                v = shown_text(r, c)
+                if form.comma && plain_number(v) { v = replace(v, ".", ",") }
+            }
+            cols = append(cols, csv_quote(v, form.sep))
+            c = c + 1
+        }
+        lines = append(lines, join(cols, form.sep))
+        r = r + 1
+    }
+    eol := "\n"
+    if form.crlf { eol = "\r\n" }
+    out := join(lines, eol)
+    if form.trailing && len(lines) > 0 { out = out + eol }
+    if form.bom { out = utf8_of(65279) + out }
+    return out
+}
+
+// write beside the target, flush to disk, then rename: the old file stays
+// whole whatever happens
+func write_safely(path, data) {
+    tmp := path + ".sheets-tmp"
+    if write_file_bytes(tmp, data) < 0 { remove(tmp)  return false }
+    if fsync(tmp) != 0 { remove(tmp)  return false }
+    if file_size(tmp) != len(data) { remove(tmp)  return false }
+    if rename(tmp, path) != 0 { remove(tmp)  return false }
+    return true
+}
+
+// where the untouched original goes before Sheets first overwrites a file
+func backup_path(path) {
+    n := base_name(path)
+    ext := file_ext(path)
+    stem := substr(n, 0, len(n) - len(ext) - 1)
+    return dir_name(path) + "/" + stem + " (original)." + ext
+}
+
+// save to `path` (.xlsx or .csv). -> "" or why nothing was written. The
+// document is marked saved only on success. Runs its work in an arena, so
+// saving again and again does not grow memory.
+func save_to(path) {
+    msg := ""
+    hash := ""
+    kept := 0
+    arena {
+        ext := file_ext(path)
+        data := bytes("")
+        err := ""
+        if ext == "csv" || ext == "tsv" || ext == "txt" {
+            form := g_csv
+            if !g_is_csv { form = default_csv_form()  form.crlf = true }
+            if ext == "tsv" { form.sep = "\t" }
+            made := build_csv(form)
+            if form.latin {
+                one, fits := to_cp1252(made)
+                // a character Windows-1252 lacks: UTF-8, marked so Excel reads it
+                if fits { data = one } else { data = bytes(utf8_of(65279) + made) }
+            } else { data = bytes(made) }
+        } else if ext == "xlsx" {
+            d, e := build_xlsx()
+            data = d
+            err = e
+        } else { err = "Save as .xlsx or .csv" }
+        // the first time Sheets overwrites a file it did not create, the
+        // original is kept beside it
+        if err == "" && path == g_path && g_backed_up == 0 && file_size(path) >= 0 {
+            bp := backup_path(path)
+            if file_size(bp) < 0 {
+                if !write_safely(bp, read_file_bytes(path)) { err = "the original could not be kept, so nothing was changed" } else { kept = 1 }
+            }
+        }
+        if err == "" {
+            if !write_safely(path, data) { err = "the file could not be written (is the disk full, or the folder read-only?)" } else { hash = escape(to_hex(sha256_bytes(data))) }
+        }
+        msg = escape(err)
+    }
+    if msg == "" {
+        g_path = path
+        if file_ext(path) != "xlsx" && !g_is_csv {
+            f := default_csv_form()
+            f.crlf = true
+            if file_ext(path) == "tsv" { f.sep = "\t" }
+            g_csv = f
+        }
+        g_is_csv = file_ext(path) != "xlsx"
+        g_saved_rev = g_rev
+        g_backed_up = 1
+        g_file_hash = hash
+    }
+    return msg
+}
+
+// can a CSV hold this document? -> what saving as CSV would lose, "" if nothing
+func csv_loses() {
+    lost := []string{}
+    formulas := false
+    looks := false
+    for k, v := range g_over {
+        if k >= STYLE_KEYS || k < 0 { looks = true } else if has_prefix(v, "f:") { formulas = true }
+    }
+    if formulas { lost = append(lost, "formulas (their results are saved)") }
+    if looks { lost = append(lost, "bold and number formats") }
+    return join(lost, " and ")
+}
+
+// ---- recovery of unsaved work ----
+// While there are unsaved changes they are written to a journal. It is removed
+// when the work is saved or deliberately thrown away.
+func recovery_dir() {
+    d := env("MACHIN_SHEETS_RECOVERY")
+    if d != "" { return d }
+    base := env("XDG_DATA_HOME")
+    if base == "" { base = env("HOME") + "/.local/share" }
+    return base + "/machin-sheets/recovery"
+}
+
+// first line: path; second: hash of the file the changes apply to, and for a
+// CSV the separator and decimal mark it was read with
+func journal_text() {
+    how := ""
+    if g_is_csv { how = str(byte_at(bytes(g_csv.sep), 0)) + "," + str(g_csv.comma) }
+    out := []string{replace(g_path, "\n", " "), g_file_hash + ";" + how}
+    for k, v := range g_over { out = append(out, str(k) + "\t" + esc_step(v)) }
+    out = append(out, "end")
+    return join(out, "\n") + "\n"
+}
+
+type Journal struct { path string  hash string  sep string  comma int  keys []int  values []string  ok bool }
+
+func read_journal(file) {
+    j := Journal{path: "", hash: "", sep: "", comma: -1, keys: []int{}, values: []string{}, ok: false}
+    s := read_file(file)
+    lines := split(s, "\n")
+    if len(lines) < 4 || lines[len(lines) - 2] != "end" { return j }
+    j.path = lines[0]
+    h := split(lines[1], ";")
+    j.hash = h[0]
+    if len(h) > 1 && h[1] != "" {
+        q := split(h[1], ",")
+        j.sep = ","
+        if q[0] == "59" { j.sep = ";" }
+        if q[0] == "9" { j.sep = "\t" }
+        j.comma = 0
+        if q[1] == "true" { j.comma = 1 }
+    }
+    i := 2
+    while i < len(lines) - 2 {
+        p := split(lines[i], "\t")
+        if len(p) == 2 { j.keys = append(j.keys, parse_int(p[0]))  j.values = append(j.values, p[1]) }
+        i = i + 1
+    }
+    j.ok = len(j.keys) > 0
+    return j
+}
+
+// bring journaled changes back as one undo step
+func restore_journal(j) {
+    step := []string{}
+    i := 0
+    while i < len(j.keys) { step = append(step, line_for(j.keys[i], j.values[i]))  i = i + 1 }
+    apply_step(step)
+}

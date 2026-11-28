@@ -1,0 +1,69 @@
+// A tiny sheet stands in for the document.
+var t_cells = make(map[int]string)
+func cell_input(r, c) (kind, body) {
+    kind = ""
+    body = ""
+    k := r * 100 + c
+    if !has(t_cells, k) { return }
+    v := t_cells[k]
+    kind = substr(v, 0, 1)
+    body = substr(v, 2, len(v))
+}
+func put(r, c, v) { t_cells[r * 100 + c] = v }
+func f(expr) {
+    cache_clear()
+    put(500, 26, "f:" + expr)
+    v := formula_value(500, 26)
+    return to_text(v)
+}
+func main() {
+    put(1, 1, "n:10")  put(2, 1, "n:20")  put(3, 1, "n:30.5")  put(4, 1, "t:abc")
+    put(1, 2, "n:3")   put(2, 2, "n:0")    put(3, 2, "t:00042") put(5, 2, "t:12,5")
+    assert_eq_str(f("1+2*3"), "7", "precedence")
+    assert_eq_str(f("(1+2)*3"), "9", "brackets")
+    assert_eq_str(f("-A1+5"), "-5", "unary minus")
+    assert_eq_str(f("A1/B2"), "#DIV/0!", "divide by zero")
+    assert_eq_str(f("A1+A4"), "#VALUE!", "text in arithmetic")
+    assert_eq_str(f("A1+C9"), "10", "an empty cell is zero")
+    assert_eq_str(f("B5*2"), "25", "decimal comma text counts in arithmetic")
+    assert_eq_str(f("SUM(A1:A4)"), "60.5", "sum skips text")
+    assert_eq_str(f("sum($A$1:A3, 1, 2)"), "63.5", "lower case, $ and extra args")
+    assert_eq_str(f("AVERAGE(A1:A2)"), "15", "average")
+    assert_eq_str(f("AVERAGE(C1:C3)"), "#DIV/0!", "average of nothing")
+    assert_eq_str(f("MIN(A1:B2)&\"/\"&MAX(A1:B2)"), "0/20", "min max concat")
+    assert_eq_str(f("COUNT(A1:B5)"), "5", "count counts numbers")
+    assert_eq_str(f("SUM(A4, A1)"), "10", "a lone reference to text is skipped")
+    assert_eq_str(f("SUM(\"x\", A1)"), "#VALUE!", "typed text is not")
+    assert_eq_str(f("ROUND(2.675,2)"), "2.68", "round half up")
+    assert_eq_str(f("ROUND(-2.5)"), "-3", "round negative half")
+    assert_eq_str(f("0.1+0.2"), "0.3", "binary noise is rounded away")
+    assert_eq_str(f("1234567.89*1"), "1234567.89", "no six-digit cut")
+    assert_eq_str(f("100000000+5"), "100000005", "big integer")
+    assert_eq_str(f("IF(A1>5,\"big\",\"small\")"), "big", "if")
+    assert_eq_str(f("IF(A1<>10,1/0,7)"), "7", "if ignores the other branch's error")
+    assert_eq_str(f("A1>=10"), "TRUE", "comparison")
+    assert_eq_str(f("\"say \"\"hi\"\"\""), "say \"hi\"", "quotes in text")
+    assert_eq_str(f("50%*A1"), "5", "percent")
+    assert_eq_str(f("VLOOKUP(1,A1:B2,2)"), "#NAME?", "unsupported function")
+    assert_eq_str(f("Other!A1"), "#REF!", "other sheet")
+    assert_eq_str(f("1+"), "#ERROR!", "broken")
+    assert_eq_str(f("SUM(A1"), "#ERROR!", "unclosed")
+    assert_eq_str(f("A1 A2"), "#ERROR!", "junk after")
+    // circular
+    put(10, 1, "f:A11+1")  put(11, 1, "f:A10+1")
+    assert_eq_str(f("A10"), "#CIRCULAR!", "two-cell loop")
+    put(12, 1, "f:A12")
+    assert_eq_str(f("A12"), "#CIRCULAR!", "self reference")
+    // a running total down 20000 rows must not overflow the stack
+    put(1, 4, "n:1")
+    i := 2
+    while i <= 20000 { put(i, 4, "f:D" + str(i - 1) + "+1")  i = i + 1 }
+    assert_eq_str(f("D20000"), "20000", "20000-long chain")
+    assert_eq_str(f("D10000*2"), "20000", "mid chain")
+    // a loop longer than the depth limit
+    i = 1
+    while i <= 600 { put(i, 5, "f:E" + str(i % 600 + 1) + "+1")  i = i + 1 }
+    assert_eq_str(f("E1"), "#CIRCULAR!", "600-long loop")
+    assert(plain_number("12") && plain_number("-0.5") && !plain_number("00042") && !plain_number("1E5") && !plain_number("12.") && !plain_number("1234567890123456"), "what is a number")
+    test_summary()
+}

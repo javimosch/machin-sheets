@@ -1,0 +1,188 @@
+// csv.src — opening and saving CSV. A CSV becomes an in-memory workbook, so the
+// rest of Sheets sees one kind of file. Rules: nothing is run as a formula,
+// codes stay text, and an unedited value is written back as it was read.
+
+type CsvForm struct {
+    sep string        // "," ";" or tab
+    crlf bool
+    bom bool
+    trailing bool     // the file ends with a line break
+    comma bool        // numbers use a decimal comma
+    latin bool        // Windows-1252, as Excel writes it on many computers
+}
+
+func default_csv_form() { return CsvForm{sep: ",", crlf: false, bom: false, trailing: true, comma: false, latin: false} }
+
+// the separator that appears most in the first line, outside quotes
+func csv_sep(s) {
+    b := bytes(s)
+    quoted := false
+    commas := 0
+    semis := 0
+    tabs := 0
+    i := 0
+    while i < len(b) {
+        c := byte_at(b, i)
+        if c == 34 { quoted = !quoted }
+        if !quoted {
+            if c == 10 { break }
+            if c == 44 { commas = commas + 1 }
+            if c == 59 { semis = semis + 1 }
+            if c == 9 { tabs = tabs + 1 }
+        }
+        i = i + 1
+    }
+    // (machin reads a return of a lone semicolon string as a bare return)
+    out := ","
+    if semis > commas && semis >= tabs { out = ";" } else if tabs > commas && tabs > semis { out = "\t" }
+    return out
+}
+
+type CsvRow struct { cells []string  raw []string }
+
+// RFC 4180: quoted fields may hold separators, line breaks and doubled quotes
+func csv_parse(s, sep) (rows) {
+    rows = []CsvRow{}
+    b := bytes(s)
+    n := len(b)
+    sc := byte_at(bytes(sep), 0)
+    row := []string{}
+    raw := []string{}
+    i := 0
+    while i < n {
+        field_ := ""
+        start := i
+        if byte_at(b, i) == 34 {
+            parts := []string{}
+            i = i + 1
+            from := i
+            while i < n {
+                if byte_at(b, i) == 34 {
+                    if i + 1 < n && byte_at(b, i + 1) == 34 { parts = append(parts, bytes_str(bytes_sub(b, from, i + 1)))  i = i + 2  from = i  continue }
+                    break
+                }
+                i = i + 1
+            }
+            parts = append(parts, bytes_str(bytes_sub(b, from, i)))
+            i = i + 1
+            // anything after the closing quote belongs to the field
+            from = i
+            while i < n && byte_at(b, i) != sc && byte_at(b, i) != 10 && byte_at(b, i) != 13 { i = i + 1 }
+            parts = append(parts, bytes_str(bytes_sub(b, from, i)))
+            field_ = join(parts, "")
+        } else {
+            from := i
+            while i < n && byte_at(b, i) != sc && byte_at(b, i) != 10 && byte_at(b, i) != 13 { i = i + 1 }
+            field_ = bytes_str(bytes_sub(b, from, i))
+        }
+        row = append(row, field_)
+        raw = append(raw, bytes_str(bytes_sub(b, start, i)))
+        if i >= n { break }
+        c := byte_at(b, i)
+        if c == sc {
+            i = i + 1
+            if i >= n { row = append(row, "")  raw = append(raw, "") }
+            continue
+        }
+        if c == 13 && i + 1 < n && byte_at(b, i + 1) == 10 { i = i + 1 }
+        i = i + 1
+        rows = append(rows, CsvRow{cells: row, raw: raw})
+        row = []string{}
+        raw = []string{}
+    }
+    if len(row) > 0 { rows = append(rows, CsvRow{cells: row, raw: raw}) }
+}
+
+// bytes of a CSV file -> (text without BOM, how to write it back)
+func csv_read_form(raw) (text, form) {
+    form = default_csv_form()
+    text = raw
+    if len(text) >= 3 && has_prefix(text, utf8_of(65279)) {
+        form.bom = true
+        text = substr(text, len(utf8_of(65279)), len(text))
+    }
+    form.sep = csv_sep(text)
+    form.crlf = index(text, "\r\n") >= 0
+    form.trailing = has_suffix(text, "\n")
+}
+
+func csv_quote(v, sep) {
+    if index(v, sep) >= 0 || index(v, "\"") >= 0 || index(v, "\n") >= 0 || index(v, "\r") >= 0 || (len(v) > 0 && (has_prefix(v, " ") || has_suffix(v, " "))) {
+        return "\"" + replace(v, "\"", "\"\"") + "\""
+    }
+    return v
+}
+
+// ---- text encodings ----
+// the characters Windows-1252 puts at bytes 128..159 (0: unused)
+var CP1252 = []int{8364, 0, 8218, 402, 8222, 8230, 8224, 8225, 710, 8240, 352, 8249, 338, 0, 381, 0, 0, 8216, 8217, 8220, 8221, 8226, 8211, 8212, 732, 8482, 353, 8250, 339, 0, 382, 376}
+
+func valid_utf8(b) {
+    n := len(b)
+    i := 0
+    while i < n {
+        c := byte_at(b, i)
+        if c < 128 { i = i + 1  continue }
+        more := 0
+        if c >= 194 && c <= 223 { more = 1 } else if c >= 224 && c <= 239 { more = 2 } else if c >= 240 && c <= 244 { more = 3 } else { return false }
+        if i + more >= n { return false }
+        k := 1
+        while k <= more {
+            d := byte_at(b, i + k)
+            if d < 128 || d > 191 { return false }
+            k = k + 1
+        }
+        i = i + more + 1
+    }
+    return true
+}
+
+func from_cp1252(b) {
+    out := []string{}
+    from := 0
+    i := 0
+    while i < len(b) {
+        c := byte_at(b, i)
+        if c >= 128 {
+            out = append(out, bytes_str(bytes_sub(b, from, i)))
+            cp := c
+            if c < 160 && CP1252[c - 128] != 0 { cp = CP1252[c - 128] }
+            out = append(out, utf8_of(cp))
+            from = i + 1
+        }
+        i = i + 1
+    }
+    out = append(out, bytes_str(bytes_sub(b, from, len(b))))
+    return join(out, "")
+}
+
+// -> the bytes in Windows-1252, ok false if some character has no place in it
+func to_cp1252(s) (out, ok) {
+    b := bytes(s)
+    ok = true
+    chunks := []string{}
+    from := 0
+    i := 0
+    while i < len(b) {
+        c := byte_at(b, i)
+        if c < 128 { i = i + 1  continue }
+        cp := 0
+        more := 1
+        if c >= 240 { more = 3  cp = c - 240 } else if c >= 224 { more = 2  cp = c - 224 } else { cp = c - 192 }
+        k := 1
+        while k <= more { cp = cp * 64 + byte_at(b, i + k) - 128  k = k + 1 }
+        one := -1
+        if cp >= 160 && cp <= 255 { one = cp }
+        j := 0
+        while j < 32 { if CP1252[j] == cp && cp != 0 { one = 128 + j }  j = j + 1 }
+        if cp >= 128 && cp < 160 && CP1252[cp - 128] == 0 { one = cp }
+        if one < 0 { ok = false  out = bytes("")  return }
+        chunks = append(chunks, to_hex(bytes_sub(b, from, i)))
+        h := "0123456789abcdef"
+        chunks = append(chunks, substr(h, one / 16, one / 16 + 1) + substr(h, one % 16, one % 16 + 1))
+        i = i + more + 1
+        from = i
+    }
+    chunks = append(chunks, to_hex(bytes_sub(b, from, len(b))))
+    out = from_hex(join(chunks, ""))
+}

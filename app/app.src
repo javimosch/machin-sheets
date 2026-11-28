@@ -1,0 +1,1484 @@
+// app.src — the window: start screen, grid, file picker, questions. All that
+// changes the document is in doc.src; one `act` string carries what the user
+// asked for, whether it came from the toolbar, a key or the menu.
+
+extern "c" {
+    header "unistd.h"
+    fn getpid() i32
+}
+
+var K_B = 5
+var K_F = 9
+var K_N = 17
+var K_O = 18
+var K_Y = 28
+var K_Z = 29
+var K_F2 = 59
+
+var RH = 26.0
+var HEAD_W = 70.0
+var GREEN = 0x1F7A52FF
+var WARN = 0xFFF4D6FF
+var GRID_LINE = 0xE6E5EEFF
+var STATUS_H = 30.0
+var APP = "Sheets"
+
+var g_loaded = 0            // a document is open in this window
+var g_readonly = 0
+var g_journal_rev = 0
+var g_journal_saved = 0
+
+// ---- this process ----
+func my_pid() { return str(getpid()) }
+
+// the file named on the command line, if any (the toolkit keeps args() empty)
+func argument() {
+    raw := read_file_bytes("/proc/self/cmdline")
+    parts := []string{}
+    from := 0
+    i := 0
+    while i < len(raw) {
+        if byte_at(raw, i) == 0 { parts = append(parts, bytes_str(bytes_sub(raw, from, i)))  from = i + 1 }
+        i = i + 1
+    }
+    if len(parts) < 2 { return "" }
+    return parts[len(parts) - 1]
+}
+
+func shell_quote(s) { return "'" + replace(s, "'", "'\\''") + "'" }
+
+func absolute(path) {
+    if path == "" || has_prefix(path, "/") || path == "--new" { return path }
+    code, out, e := exec("pwd")
+    return trim(out) + "/" + path
+}
+
+// another window, for another file
+func open_window(arg) {
+    code, exe, e := exec("readlink /proc/" + my_pid() + "/exe")
+    x := system("setsid " + shell_quote(trim(exe)) + " " + shell_quote(arg) + " </dev/null >/dev/null 2>&1 &")
+}
+
+// ---- where things are kept ----
+func data_dir() {
+    base := env("XDG_DATA_HOME")
+    if base == "" { base = env("HOME") + "/.local/share" }
+    return base + "/machin-sheets"
+}
+func make_dirs(path) {
+    parts := split(path, "/")
+    p := ""
+    i := 1
+    while i < len(parts) {
+        p = p + "/" + parts[i]
+        if !is_dir(p) { x := mkdir(p) }
+        i = i + 1
+    }
+}
+
+func recent_files() {
+    out := []string{}
+    lines := split(read_file(data_dir() + "/recent.txt"), "\n")
+    i := 0
+    while i < len(lines) && len(out) < 6 {
+        if lines[i] != "" && file_size(lines[i]) >= 0 { out = append(out, lines[i]) }
+        i = i + 1
+    }
+    return out
+}
+func remember(path) {
+    if path == "" { return }
+    out := []string{path}
+    old := recent_files()
+    i := 0
+    while i < len(old) { if old[i] != path { out = append(out, old[i]) }  i = i + 1 }
+    make_dirs(data_dir())
+    x := write_file(data_dir() + "/recent.txt", join(out, "\n") + "\n")
+}
+
+// ---- recovery ----
+func my_journal() { return recovery_dir() + "/" + my_pid() + ".journal" }
+
+// keep the journal in step with the unsaved changes. No flush to disk: a
+// closed or killed program loses nothing, and after a power cut the system
+// has written it within about half a minute.
+func keep_journal() {
+    if g_loaded == 0 || (g_rev == g_journal_rev && g_saved_rev == g_journal_saved) { return }
+    g_journal_rev = g_rev
+    g_journal_saved = g_saved_rev
+    arena {
+        if !is_dirty() {
+            remove(my_journal())
+        } else {
+            make_dirs(recovery_dir())
+            tmp := my_journal() + ".tmp"
+            if write_file(tmp, journal_text()) >= 0 { x := rename(tmp, my_journal()) }
+        }
+    }
+}
+func drop_journal() { remove(my_journal()) }
+
+// journals left by windows that no longer run
+func orphans() {
+    out := []string{}
+    d := recovery_dir()
+    if !is_dir(d) { return out }
+    names := list_dir(d)
+    i := 0
+    while i < len(names) {
+        n := names[i]
+        if has_suffix(n, ".journal") {
+            pid := substr(n, 0, len(n) - 8)
+            if pid != my_pid() && !is_dir("/proc/" + pid) { out = append(out, d + "/" + n) }
+        }
+        i = i + 1
+    }
+    return sort(out)
+}
+
+// ---- messages ----
+func say(s) { set_str("status", s) }
+func problem(s) { set_str("problem", s) }
+func modal(name) { set_str("modal", name)  blur()  animate() }
+func close_modal() { set_str("modal", "")  blur()  animate() }
+
+func doc_title() {
+    if g_path == "" { return state_str("suggest", "New sheet") }
+    return base_name(g_path)
+}
+
+// ---- opening into this window ----
+func after_open() {
+    g_loaded = 1
+    g_journal_rev = g_rev
+    g_journal_saved = g_saved_rev
+    set_str("screen", "grid")
+    set_int("top", 1)  set_int("left", 1)
+    set_int("cr", 1)  set_int("cc", 1)  set_int("ar", 1)  set_int("ac", 1)
+    set_str("problem", "")
+    close_modal()
+    say("")
+}
+
+func load_new() {
+    err := open_new()
+    if err != "" { problem(err)  return }
+    after_open()
+}
+
+func load_file(path) {
+    err := open_path(path)
+    if err != "" {
+        problem("Could not open " + base_name(path) + ": " + err + ".")
+        close_modal()
+        return
+    }
+    remember(path)
+    after_open()
+    left := orphans()
+    i := 0
+    while i < len(left) {
+        j := read_journal(left[i])
+        if j.ok && j.path == path { set_str("orphan", left[i])  modal("recover") }
+        i = i + 1
+    }
+    if state_str("modal", "") == "" && len(g_notes) > 0 { modal("notes") }
+}
+
+// a CSV is shown first, so its separator and decimal mark can be changed
+func ask_open(path) {
+    ext := file_ext(path)
+    if (ext == "csv" || ext == "tsv" || ext == "txt") && file_size(path) >= 0 && file_size(path) <= 67108864 {
+        set_str("csv:path", path)
+        set_str("csv:sep", "")
+        set_int("csv:comma", -1)
+        set_str("screen", "csv")
+        close_modal()
+        return
+    }
+    load_file(path)
+}
+
+// is this window still an untouched blank sheet (so it can be replaced)?
+func is_blank() { return g_loaded == 1 && g_path == "" && g_undo_end == 0 && len(g_notes) == 0 }
+
+func want_open(path) {
+    if g_loaded == 0 { ask_open(path)  return }
+    open_window(path)
+    if is_blank() { drop_journal()  close_answer(true) } else { close_modal() }
+}
+
+func recover(file) {
+    j := read_journal(file)
+    if !j.ok { remove(file)  return }
+    changed := false
+    if g_loaded == 0 {
+        err := ""
+        if j.path == "" || file_size(j.path) < 0 {
+            changed = j.path != ""
+            err = open_new()
+        } else {
+            g_force_sep = j.sep
+            g_force_comma = j.comma
+            err = open_path(j.path)
+        }
+        if err != "" { problem("Could not restore: " + err + ".")  return }
+        after_open()
+    }
+    if j.hash != "" && g_file_hash != j.hash { changed = true }
+    restore_journal(j)
+    if changed {
+        // never apply old changes over a file that has moved on
+        g_path = ""
+        set_str("suggest", "Restored sheet")
+        problem("The file changed after those edits. They are restored here as a new sheet: check it, then use Save as.")
+    } else {
+        say("Your unsaved changes are back. Save to keep them.")
+    }
+    keep_journal()
+    remove(file)
+    close_modal()
+}
+
+// ---- saving ----
+// the file on disk is not the one this window read or wrote
+func changed_on_disk() {
+    if g_path == "" || g_file_hash == "" || file_size(g_path) < 0 { return false }
+    return to_hex(sha256_bytes(read_file_bytes(g_path))) != g_file_hash
+}
+
+// after the question about unsaved work: "" nothing, "quit" close the window
+func finish_save(path) {
+    t := now_ms()
+    err := save_to(path)
+    if err != "" {
+        problem("Your file was not saved: " + err + ". Your changes are still here; try Save as.")
+        set_int("quit_after_save", 0)
+        close_answer(false)
+        close_modal()
+        return
+    }
+    set_str("problem", "")
+    remember(path)
+    msg := "Saved " + base_name(path)
+    if g_backed_up == 1 && file_size(backup_path(path)) >= 0 && state_int("told_backup", 0) == 0 {
+        msg = msg + ". The file as it was is kept as " + base_name(backup_path(path))
+        set_int("told_backup", 1)
+    }
+    say(msg)
+    keep_journal()
+    close_modal()
+    if state_int("quit_after_save", 0) == 1 { drop_journal()  close_answer(true) }
+}
+
+// save to a chosen path, asking first when something would be lost
+func try_save(path, confirmed) {
+    set_str("target", path)
+    if !confirmed && file_ext(path) != "xlsx" && csv_loses() != "" { modal("csvloss")  return }
+    if !confirmed && path != g_path && file_size(path) >= 0 { modal("replace")  return }
+    if !confirmed && path == g_path && changed_on_disk() { modal("moved")  return }
+    finish_save(path)
+}
+
+func picker_open(mode) {
+    d := state_str("pick:dir", "")
+    if d == "" {
+        if g_path != "" { d = dir_name(g_path) } else if is_dir(env("HOME") + "/Documents") { d = env("HOME") + "/Documents" } else { d = env("HOME") }
+        set_str("pick:dir", d)
+    }
+    set_int("pick:scroll", 0)
+    set_str("pick:error", "")
+    if mode == "save" {
+        n := state_str("suggest", "New sheet") + ".xlsx"
+        if g_path != "" { n = base_name(g_path) }
+        set_str("pick:name", n)
+        set_int("pick:name:caret", len(n))
+    }
+    set_str("pick:mode", mode)
+    modal("picker")
+    if mode == "save" { select_stem() }
+}
+
+// put the cursor in the name box with the name selected, up to the extension:
+// typing replaces the name and keeps .xlsx
+func select_stem() {
+    n := state_str("pick:name", "")
+    e := file_ext(n)
+    stem := len(n)
+    if len(e) < len(n) { stem = len(n) - len(e) - 1 }
+    set_int("pick:name:caret", stem)
+    set_int("pick:name:seen", stem)
+    set_int("pick:name:anchor", 0)
+    focus("pick:name")
+}
+
+func do_save() {
+    if g_path == "" { picker_open("save") } else { try_save(g_path, false) }
+}
+
+// ---- small widgets ----
+// test hook: where each named thing is on screen, for test/window.py
+var g_spots = ""
+var g_testing = 0
+func spot(name, i) {
+    if g_testing == 1 && i < g_prevn && prev_w(i) > 0.0 { g_spots = g_spots + "at " + str(int(prev_x(i) + prev_w(i) / 2.0)) + " " + str(int(prev_y(i) + prev_h(i) / 2.0)) + " " + name + "\n" }
+}
+
+// the main button of a screen or dialog
+func primary(name) {
+    i := row()
+    padxy(18.0, 10.0)
+    radius(8.0)
+    center()
+    c := C_ACCENT
+    if hovered(i) { c = C_ACCENT_HI  mdk_cursor(2) }
+    if pressed(i) { c = C_ACCENT_LO }
+    bg(c)
+    shadow(6.0, 0x00000040)
+    spot(name, i)
+    text(name, 15.0)
+    fg(0xFFFFFFFF)
+    end()
+    return clicked(i)
+}
+
+func sep_line() {
+    col()
+    size(1.0, 20.0)
+    bg(C_BORDER)
+    end()
+}
+
+func tool(name) {
+    i := row()
+    spot(name, i)
+    padxy(9.0, 6.0)
+    radius(7.0)
+    border(1.0, C_BORDER)
+    if hovered(i) { bg(C_SURFACE2)  mdk_cursor(2) } else { bg(C_BG) }
+    text(name, 13.0)
+    end()
+    return clicked(i)
+}
+
+func chip(name, on) {
+    i := row()
+    spot(name, i)
+    padxy(10.0, 6.0)
+    radius(7.0)
+    if on { bg(GREEN) } else { border(1.0, C_BORDER)  if hovered(i) { bg(C_SURFACE2) } else { bg(C_BG) } }
+    if hovered(i) { mdk_cursor(2) }
+    text(name, 13.0)
+    if on { fg(0xFFFFFFFF) }
+    end()
+    return clicked(i)
+}
+
+func menu_item(name, hint) {
+    i := row()
+    spot("menu " + name, i)
+    fillw()
+    padxy(14.0, 7.0)
+    gap(18.0)
+    align(A_CENTER)
+    if hovered(i) { bg(C_SURFACE2)  mdk_cursor(2) }
+    text(name, 13.0)
+    spacer()
+    text(hint, 12.0)
+    fg(C_MUTED)
+    end()
+    return clicked(i)
+}
+
+// a dialog over a veil. Close it with end() end()
+func card_begin(w, title) {
+    col()
+    size(mdk_win_w(), mdk_win_h())
+    bg(0x1C1C2666)
+    center()
+    at(0.0, 0.0)
+    col()
+    width(w)
+    pad(22.0)
+    gap(12.0)
+    radius(12.0)
+    bg(C_BG)
+    border(1.0, C_BORDER)
+    shadow(24.0, 0x00000055)
+    text(title, 18.0)
+    bold()
+}
+
+func buttons_begin() {
+    row()
+    fillw()
+    gap(10.0)
+    spacer()
+}
+
+func banner(msg) {
+    row()
+    fillw()
+    padxy(14.0, 6.0)
+    gap(10.0)
+    align(A_CENTER)
+    bg(WARN)
+    col()
+    grow(1.0)
+    para(msg, 13.0)
+    end()
+    x := tool("Dismiss")
+    end()
+    return x
+}
+
+// ---- the file picker ----
+func shown_in_picker(name, dir) {
+    if has_prefix(name, ".") { return false }
+    if dir { return true }
+    e := file_ext(name)
+    return e == "xlsx" || e == "csv" || e == "tsv"
+}
+
+func pick_into(d) {
+    set_str("pick:dir", d)
+    set_int("pick:scroll", 0)
+    set_str("pick:error", "")
+    animate()
+}
+
+func pick_save(name) {
+    name = trim(name)
+    if name == "" { set_str("pick:error", "Give the file a name.")  return }
+    path := name
+    if !has_prefix(path, "/") {
+        d := state_str("pick:dir", env("HOME"))
+        if d == "/" { d = "" }
+        path = d + "/" + name
+    }
+    e := file_ext(path)
+    if e != "xlsx" && e != "csv" && e != "tsv" { path = path + ".xlsx" }
+    if is_dir(path) { set_str("pick:error", "That is a folder.")  return }
+    if !is_dir(dir_name(path)) { set_str("pick:error", "That folder does not exist.")  return }
+    try_save(path, false)
+}
+
+func picker_view() {
+    saving := state_str("pick:mode", "open") == "save"
+    d := state_str("pick:dir", env("HOME"))
+    heading := "Open a file"
+    if saving { heading = "Save as" }
+    card_begin(640.0, heading)
+        row()
+        fillw()
+        gap(8.0)
+        align(A_CENTER)
+            if tool("Up") { pick_into(dir_name(d)) }
+            if tool("Home") { pick_into(env("HOME")) }
+            if is_dir(env("HOME") + "/Documents") { if tool("Documents") { pick_into(env("HOME") + "/Documents") } }
+            if is_dir(env("HOME") + "/Downloads") { if tool("Downloads") { pick_into(env("HOME") + "/Downloads") } }
+        end()
+        // the end of a long path is the part that matters
+        shown_d := d
+        if len(shown_d) > 70 {
+            cut := len(shown_d) - 68
+            while cut < len(shown_d) && substr(shown_d, cut, cut + 1) != "/" { cut = cut + 1 }
+            shown_d = "…" + substr(shown_d, cut, len(shown_d))
+        }
+        text(shown_d, 12.0)
+        fg(C_MUTED)
+        folders := []string{}
+        files := []string{}
+        names := sort(list_dir(d))
+        base := d
+        if base == "/" { base = "" }
+        i := 0
+        while i < len(names) && len(folders) + len(files) < 2000 {
+            dir_ := is_dir(base + "/" + names[i])
+            if shown_in_picker(names[i], dir_) { if dir_ { folders = append(folders, names[i]) } else { files = append(files, names[i]) } }
+            i = i + 1
+        }
+        total := len(folders) + len(files)
+        room := int((mdk_win_h() - 330.0) / 28.0)
+        if room < 4 { room = 4 }
+        if room > 12 { room = 12 }
+        scroll := state_int("pick:scroll", 0) - int(mdk_wheel() * 3.0)
+        scroll = maxi(0, mini(scroll, total - room))
+        set_int("pick:scroll", scroll)
+        chosen := ""
+        into := ""
+        col()
+        fillw()
+        height(float(room) * 28.0 + 8.0)
+        padxy(4.0, 4.0)
+        radius(8.0)
+        border(1.0, C_BORDER)
+        clip()
+            if total == 0 { text("  No folders or sheets here.", 13.0)  fg(C_MUTED) }
+            k := scroll
+            while k < total && k < scroll + room {
+                name := ""
+                dir_ := k < len(folders)
+                if dir_ { name = folders[k] } else { name = files[k - len(folders)] }
+                r := row()
+                fillw()
+                height(28.0)
+                padxy(10.0, 5.0)
+                gap(10.0)
+                radius(6.0)
+                if hovered(r) { bg(C_SURFACE2)  mdk_cursor(2) }
+                spot("row " + name, r)
+                    if dir_ {
+                        text(name + "/", 14.0)
+                        bold()
+                    } else {
+                        text(name, 14.0)
+                    }
+                end()
+                if clicked(r) { if dir_ { into = base + "/" + name } else { chosen = name } }
+                k = k + 1
+            }
+        end()
+        if total > room { text(str(scroll + 1) + " to " + str(mini(total, scroll + room)) + " of " + str(total) + " (scroll for more)", 12.0)  fg(C_MUTED) }
+        if saving {
+            row()
+            fillw()
+            gap(10.0)
+            align(A_CENTER)
+                text("Name", 13.0)
+                col()
+                grow(1.0)
+                align(A_STRETCH)
+                    typed := text_field("pick:name", "File name")
+                end()
+            end()
+            text("End the name with .xlsx (Excel) or .csv.", 12.0)
+            fg(C_MUTED)
+        } else {
+            row()
+            fillw()
+            gap(10.0)
+            align(A_CENTER)
+                text("Or type a path", 13.0)
+                col()
+                grow(1.0)
+                align(A_STRETCH)
+                    typed2 := text_field("pick:path", "/home/…/file.xlsx")
+                end()
+            end()
+        }
+        err := state_str("pick:error", "")
+        if err != "" { text(err, 13.0)  fg(C_DANGER) }
+        buttons_begin()
+            cancel := tool("Cancel")
+            ok := false
+            if saving { ok = primary("Save") } else { ok = primary("Open") }
+        end()
+    end()
+    end()
+    if cancel || key(K_ESCAPE) {
+        set_int("quit_after_save", 0)
+        close_answer(false)
+        close_modal()
+        return
+    }
+    if into != "" { pick_into(into)  return }
+    if saving {
+        if chosen != "" { set_str("pick:name", chosen)  set_int("pick:name:caret", len(chosen))  animate() }
+        if ok || (focused("pick:name") && key(K_RETURN)) { pick_save(state_str("pick:name", "")) }
+    } else {
+        if chosen != "" { want_open(base + "/" + chosen)  return }
+        if ok || (focused("pick:path") && key(K_RETURN)) {
+            p := trim(state_str("pick:path", ""))
+            if has_prefix(p, "~/") { p = env("HOME") + substr(p, 1, len(p)) }
+            if p == "" { set_str("pick:error", "Click a file, or type its path.") } else if is_dir(p) { pick_into(p) } else if file_size(p) < 0 { set_str("pick:error", "There is no such file.") } else { want_open(absolute(p)) }
+        }
+    }
+}
+
+// ---- the other questions ----
+var FUNCTIONS = []string{"SUM", "AVERAGE", "MIN", "MAX", "COUNT", "ROUND", "IF"}
+
+// "=SUMM(A1)" -> what is wrong, in words, and a corrected formula if clear
+func formula_help(input) (msg, fixed) {
+    fixed = ""
+    msg = "Sheets cannot read this formula. Check brackets, signs and cell names."
+    b := bytes(input)
+    i := 0
+    from := -1
+    while i < len(b) {
+        c := byte_at(b, i)
+        letter := (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+        if letter { if from < 0 { from = i } } else {
+            if c == 40 && from >= 0 {
+                name := to_upper(substr(input, from, i))
+                known := false
+                near := ""
+                k := 0
+                while k < len(FUNCTIONS) {
+                    f := FUNCTIONS[k]
+                    if f == name { known = true } else if near == "" && (has_prefix(name, f) || has_prefix(f, name) || (len(name) == len(f) && substr(name, 0, 2) == substr(f, 0, 2))) { near = f }
+                    k = k + 1
+                }
+                if !known {
+                    msg = "There is no function called " + name + " in Sheets."
+                    if near != "" {
+                        msg = msg + " Did you mean " + near + "?"
+                        fixed = substr(input, 0, from) + near + substr(input, i, len(input))
+                    } else {
+                        msg = msg + " It has SUM, AVERAGE, MIN, MAX, COUNT, ROUND and IF."
+                    }
+                    return
+                }
+            }
+            from = -1
+        }
+        i = i + 1
+    }
+}
+
+func dialog_view(m) {
+    if m == "picker" { picker_view()  return }
+    if m == "notes" {
+        card_begin(560.0, "Before you edit this file")
+            i := 0
+            while i < len(g_notes) { para(g_notes[i], 14.0)  i = i + 1 }
+            buttons_begin()
+                ro := tool("Look only")
+                cp := tool("Work on a copy")
+                go_ := primary("Edit this file")
+            end()
+        end()
+        end()
+        if ro { g_readonly = 1  close_modal() }
+        if cp {
+            n := base_name(g_path)
+            set_str("suggest", substr(n, 0, len(n) - len(file_ext(n)) - 1) + " (copy)")
+            set_str("pick:dir", dir_name(g_path))
+            g_path = ""
+            close_modal()
+            say("This is a copy: the original file will not be touched.")
+        }
+        if go_ { close_modal() }
+        return
+    }
+    if m == "close" {
+        card_begin(500.0, "Save your changes?")
+            para("\"" + doc_title() + "\" has changes that are not saved.", 14.0)
+            buttons_begin()
+                discard := tool("Close without saving")
+                keep := tool("Keep editing")
+                sv := primary("Save and close")
+            end()
+        end()
+        end()
+        if discard { drop_journal()  close_answer(true)  close_modal() }
+        if keep || key(K_ESCAPE) { close_answer(false)  close_modal() }
+        if sv { set_int("quit_after_save", 1)  close_modal()  do_save() }
+        return
+    }
+    if m == "replace" || m == "moved" {
+        heading := "Replace the file?"
+        if m == "moved" { heading = "The file changed on disk" }
+        card_begin(500.0, heading)
+            if m == "moved" {
+                para("Something else changed \"" + base_name(g_path) + "\" since you opened it. Saving now would overwrite those changes.", 14.0)
+            } else {
+                para("\"" + base_name(state_str("target", "")) + "\" already exists.", 14.0)
+            }
+            buttons_begin()
+                no := tool("Cancel")
+                other := tool("Save under another name")
+                yes := primary("Replace it")
+            end()
+        end()
+        end()
+        if no || key(K_ESCAPE) { set_int("quit_after_save", 0)  close_answer(false)  close_modal() }
+        if other { picker_open("save") }
+        if yes { close_modal()  finish_save(state_str("target", "")) }
+        return
+    }
+    if m == "csvloss" {
+        card_begin(520.0, "A CSV file keeps less")
+            para("CSV holds only values. It would not keep " + csv_loses() + ".", 14.0)
+            buttons_begin()
+                no2 := tool("Cancel")
+                anyway := tool("Save as CSV")
+                excel := primary("Save as .xlsx instead")
+            end()
+        end()
+        end()
+        if no2 || key(K_ESCAPE) { set_int("quit_after_save", 0)  close_answer(false)  close_modal() }
+        if anyway {
+            p := state_str("target", "")
+            close_modal()
+            if p != g_path && file_size(p) >= 0 { modal("replace") } else { finish_save(p) }
+        }
+        if excel {
+            picker_open("save")
+            n := base_name(state_str("target", ""))
+            n = substr(n, 0, len(n) - len(file_ext(n)) - 1) + ".xlsx"
+            set_str("pick:name", n)
+            select_stem()
+        }
+        return
+    }
+    if m == "recover" {
+        card_begin(500.0, "Sheets closed with unsaved changes")
+            para("Changes to \"" + base_name(g_path) + "\" were not saved last time.", 14.0)
+            buttons_begin()
+                throw_ := tool("Throw them away")
+                restore := primary("Restore them")
+            end()
+        end()
+        end()
+        if throw_ { remove(state_str("orphan", ""))  close_modal()  if len(g_notes) > 0 { modal("notes") } }
+        if restore { recover(state_str("orphan", "")) }
+        return
+    }
+    if m == "formula" {
+        input := state_str("formula:text", "")
+        msg, fixed := formula_help(input)
+        card_begin(520.0, "Check this formula")
+            para(msg, 14.0)
+            text(input, 14.0)
+            fg(C_MUTED)
+            buttons_begin()
+                keep2 := tool("Keep it as it is")
+                again := tool("Correct it")
+                use := false
+                if fixed != "" { use = primary("Use the suggestion") }
+            end()
+        end()
+        end()
+        if keep2 { close_modal() }
+        if again || key(K_ESCAPE) { undo()  close_modal()  set_str("again", input) }
+        if use { undo()  set_cell(state_int("formula:r", 1), state_int("formula:c", 1), fixed)  close_modal() }
+        return
+    }
+}
+
+// ---- the start screen and the CSV preview ----
+func start_view() {
+    col()
+    fill()
+    center()
+    gap(14.0)
+    bg(C_SURFACE)
+        text(APP, 34.0)
+        bold()
+        fg(GREEN)
+        text("Lists and budgets, saved as Excel or CSV files.", 15.0)
+        fg(C_MUTED)
+        msg := state_str("problem", "")
+        if msg != "" { row()  width(560.0)  padxy(14.0, 8.0)  radius(8.0)  bg(WARN)  col()  grow(1.0)  para(msg, 13.0)  end()  end() }
+        row()
+        gap(12.0)
+            nw := primary("New sheet")
+            op := tool("Open a file")
+        end()
+        left := orphans()
+        pick := ""
+        restore := ""
+        throw_ := ""
+        i := 0
+        while i < len(left) && i < 3 {
+            j := read_journal(left[i])
+            if j.ok {
+                row()
+                width(560.0)
+                padxy(14.0, 8.0)
+                gap(10.0)
+                align(A_CENTER)
+                radius(8.0)
+                bg(WARN)
+                    name := "a new sheet"
+                    if j.path != "" { name = base_name(j.path) }
+                    col()
+                    grow(1.0)
+                        para("Unsaved changes to " + name + " were found.", 13.0)
+                    end()
+                    if tool("Restore") { restore = left[i] }
+                    if tool("Throw away") { throw_ = left[i] }
+                end()
+            } else { remove(left[i]) }
+            i = i + 1
+        }
+        recents := recent_files()
+        if len(recents) > 0 {
+            col()
+            width(560.0)
+            gap(2.0)
+                text("Recent files", 13.0)
+                fg(C_MUTED)
+                k := 0
+                while k < len(recents) {
+                    r := row()
+                    fillw()
+                    padxy(12.0, 7.0)
+                    gap(12.0)
+                    radius(7.0)
+                    bg(C_BG)
+                    clip()
+                    if hovered(r) { bg(C_SURFACE2)  mdk_cursor(2) }
+                    spot("recent " + base_name(recents[k]), r)
+                        text(base_name(recents[k]), 14.0)
+                        text(dir_name(recents[k]), 12.0)
+                        fg(C_MUTED)
+                    end()
+                    if clicked(r) { pick = recents[k] }
+                    k = k + 1
+                }
+            end()
+        }
+    end()
+    if state_str("modal", "") != "" { return }
+    if nw || (ctrl() && key(K_N)) { load_new() }
+    if op || (ctrl() && key(K_O)) { picker_open("open") }
+    if pick != "" { ask_open(pick) }
+    if restore != "" { recover(restore) }
+    if throw_ != "" { remove(throw_)  animate() }
+}
+
+func csv_view() {
+    path := state_str("csv:path", "")
+    chosen := state_str("csv:sep", "")
+    forced := state_int("csv:comma", -1)
+    rows, used, comma := csv_peek(path, chosen)
+    if forced >= 0 { comma = forced == 1 }
+    col()
+    fill()
+    pad(28.0)
+    gap(14.0)
+        text("Opening " + base_name(path), 22.0)
+        bold()
+        para("Check that the columns look right. Codes such as 00042 stay as they are, and nothing in the file is run as a formula.", 14.0)
+        row()
+        gap(8.0)
+        align(A_CENTER)
+            text("Columns are separated by", 14.0)
+            if chip("Comma ,", used == ",") { set_str("csv:sep", ",")  animate() }
+            if chip("Semicolon ;", used == ";") { set_str("csv:sep", ";")  animate() }
+            if chip("Tab", used == "\t") { set_str("csv:sep", "\t")  animate() }
+        end()
+        row()
+        gap(8.0)
+        align(A_CENTER)
+            text("Decimals are written", 14.0)
+            if chip("12.50", !comma) { set_int("csv:comma", 0)  animate() }
+            if chip("12,50", comma) { set_int("csv:comma", 1)  animate() }
+        end()
+        col()
+        fillw()
+        border(1.0, C_BORDER)
+        clip()
+            i := 0
+            while i < len(rows) {
+                row()
+                height(RH)
+                    j := 0
+                    while j < len(rows[i].cells) && j < 8 {
+                        row()
+                        width(150.0)
+                        height(RH)
+                        padxy(7.0, 4.0)
+                        border(0.5, C_BORDER)
+                        clip()
+                            text(one_line(rows[i].cells[j]), 13.0)
+                        end()
+                        j = j + 1
+                    }
+                end()
+                i = i + 1
+            }
+        end()
+        row()
+        gap(10.0)
+            back := tool("Cancel")
+            go_ := primary("Open")
+        end()
+    end()
+    if back || key(K_ESCAPE) { set_str("screen", "start")  animate() }
+    if go_ || key(K_RETURN) {
+        g_force_sep = used
+        g_force_comma = 0
+        if comma { g_force_comma = 1 }
+        set_str("screen", "start")
+        load_file(path)
+        animate()
+    }
+}
+
+// a cell on one line
+func one_line(s) { return replace(replace(replace(s, "\r", ""), "\n", " "), "\t", " ") }
+
+// ---- the grid ----
+func clampi(v, lo, hi) { return maxi(lo, mini(v, hi)) }
+
+func start_edit(r, c, value) {
+    set_int("edit:r", r)
+    set_int("edit:c", c)
+    set_str("fx", value)
+    set_int("fx:caret", len(value))
+    set_int("editing", 1)
+    focus("fx")
+    animate()
+}
+
+// put what was typed into the cell, and question a formula that cannot work
+func commit(r, c, v) {
+    before := g_undo_at
+    set_cell(r, c, v)
+    if g_undo_at != before && has_prefix(v, "=") {
+        res := formula_value(r, c)
+        if res.kind == V_ERR && (res.text == "#NAME?" || res.text == "#ERROR!") {
+            set_str("formula:text", v)
+            set_int("formula:r", r)
+            set_int("formula:c", c)
+            modal("formula")
+        }
+    }
+}
+
+// the last row and column that hold anything
+func used_area() (rows_, cols_) {
+    rows_ = 1
+    cols_ = 1
+    if g_sheet.count > 0 { rows_ = mini(ROWS_MAX, cell_at(g_sheet, g_sheet.count - 1).row) }
+    i := 0
+    while i < len(g_sheet.rows) && i < 1 { i = i + 1 }
+    for k, v := range g_over {
+        if k > 0 && k < STYLE_KEYS && !has_prefix(v, "c:") { rows_ = maxi(rows_, k / 100)  cols_ = maxi(cols_, k % 100) }
+    }
+    c := COLS_MAX
+    while c > cols_ {
+        r := 1
+        while r <= mini(rows_, 200) {
+            if base_index(r, c) >= 0 { cols_ = c  r = rows_ }
+            r = r + 1
+        }
+        c = c - 1
+    }
+}
+
+func grid_view() {
+    cr := state_int("cr", 1)
+    cc := state_int("cc", 1)
+    ar := state_int("ar", 1)
+    ac := state_int("ac", 1)
+    top := state_int("top", 1)
+    left := state_int("left", 1)
+    editing := state_int("editing", 0) == 1
+    was_editing := editing
+    m := state_str("modal", "")
+    asking := m != ""
+
+    col()
+    fill()
+        menu := state_int("menu", 0) == 1
+        finding := state_int("finding", 0) == 1
+        typing := editing || asking || (finding && focused("find"))
+        busy := asking || menu
+        act := ""
+        row()
+        fillw()
+        padxy(8.0, 7.0)
+        gap(4.0)
+        align(A_CENTER)
+        bg(C_SURFACE)
+            if tool("New") || (!asking && ctrl() && key(K_N)) { act = "new" }
+            if tool("Open") || (!asking && ctrl() && key(K_O)) { act = "open" }
+            if tool("Save") || (!asking && ctrl() && !shift() && key(K_S)) { act = "save" }
+            if tool("Save as") || (!asking && ctrl() && shift() && key(K_S)) { act = "saveas" }
+            sep_line()
+            if tool("Undo") || (!typing && ctrl() && key(K_Z)) { act = "undo" }
+            if tool("Redo") || (!typing && ctrl() && key(K_Y)) { act = "redo" }
+            sep_line()
+            if tool("Cut") || (!typing && ctrl() && key(K_X)) { act = "cut" }
+            if tool("Copy") || (!typing && ctrl() && key(K_C)) { act = "copy" }
+            if tool("Paste") || (!typing && ctrl() && key(K_V)) { act = "paste" }
+            sep_line()
+            if tool("Bold") || (!typing && ctrl() && key(K_B)) { act = "bold" }
+            if tool("Number") { act = "num" }
+            if tool("Euro €") { act = "eur" }
+            if tool("Date") { act = "date" }
+            sep_line()
+            if tool("Sum") { act = "sum" }
+            if tool("Find") || (!asking && ctrl() && key(K_F)) { act = "find" }
+        end()
+        msg := state_str("problem", "")
+        banners := 0.0
+        if msg != "" {
+            banners = 38.0
+            if banner(msg) { set_str("problem", "")  animate() }
+        }
+        if g_readonly == 1 {
+            banners = banners + 28.0
+            row()
+            fillw()
+            height(28.0)
+            padxy(14.0, 5.0)
+            bg(WARN)
+                text("Look only: nothing in this file can be changed from this window.", 13.0)
+            end()
+        }
+        if finding {
+            banners = banners + 46.0
+            row()
+            fillw()
+            padxy(10.0, 4.0)
+            gap(8.0)
+            align(A_CENTER)
+                text("Find", 13.0)
+                col()
+                width(280.0)
+                align(A_STRETCH)
+                    q := text_field("find", "Text to look for")
+                end()
+                seek := tool("Find next") || (!asking && focused("find") && key(K_RETURN))
+                if seek && trim(q) != "" {
+                    fr, fc := find_next(q, cr, cc)
+                    if fr == 0 { say("Nothing found") } else {
+                        cr = fr  cc = fc  ar = fr  ac = fc
+                        set_int("follow", 1)
+                        say("Found in " + col_name(fc) + str(fr))
+                    }
+                    focus("find")
+                    animate()
+                }
+                if tool("Close") || (focused("find") && key(K_ESCAPE)) { set_int("finding", 0)  blur()  animate() }
+            end()
+        }
+        row()
+        fillw()
+        padxy(10.0, 4.0)
+        gap(8.0)
+        align(A_CENTER)
+            row()
+            width(64.0)
+                text(col_name(cc) + str(cr), 14.0)
+                bold()
+            end()
+            col()
+            grow(1.0)
+            align(A_STRETCH)
+                if editing {
+                    v := text_field("fx", "")
+                    if key(K_RETURN) || key(K_TAB) {
+                        cr = state_int("edit:r", cr)
+                        cc = state_int("edit:c", cc)
+                        commit(cr, cc, v)
+                        editing = false
+                        if key(K_TAB) { cc = mini(COLS_MAX, cc + 1) } else { cr = mini(ROWS_MAX, cr + 1) }
+                        ar = cr  ac = cc
+                        set_int("follow", 1)
+                        if state_str("modal", "") == "" { blur() }
+                        animate()
+                    } else if key(K_ESCAPE) {
+                        editing = false
+                        blur()
+                        animate()
+                    } else if !focused("fx") {
+                        // clicking elsewhere keeps what was typed
+                        commit(state_int("edit:r", cr), state_int("edit:c", cc), v)
+                        editing = false
+                        animate()
+                    }
+                } else {
+                    b := row()
+                    padxy(12.0, 9.0)
+                    border(1.0, C_BORDER)
+                    radius(8.0)
+                    clip()
+                        text(one_line(edit_value(cr, cc)), 14.0)
+                    end()
+                    if !busy && clicked(b) && g_readonly == 0 { start_edit(cr, cc, edit_value(cr, cc))  editing = true }
+                }
+            end()
+        end()
+
+        again := state_str("again", "")
+        if again != "" && !asking && !editing {
+            set_str("again", "")
+            start_edit(cr, cc, again)
+            editing = true
+            was_editing = true
+        }
+
+        if !was_editing && !busy && !typing {
+            moved := false
+            if key(K_DOWN) { cr = cr + 1  moved = true }
+            if key(K_UP) { cr = cr - 1  moved = true }
+            if key(K_RIGHT) || (key(K_TAB) && !shift()) { cc = cc + 1  moved = true }
+            if key(K_LEFT) || (key(K_TAB) && shift()) { cc = cc - 1  moved = true }
+            if key(K_PAGEDOWN) { cr = cr + 25  moved = true }
+            if key(K_PAGEUP) { cr = cr - 25  moved = true }
+            if key(K_HOME) { cc = 1  if ctrl() { cr = 1 }  moved = true }
+            if key(K_END) {
+                ur, uc := used_area()
+                if ctrl() { cr = ur }
+                cc = uc
+                moved = true
+            }
+            cr = clampi(cr, 1, ROWS_MAX)
+            cc = clampi(cc, 1, COLS_MAX)
+            if moved {
+                if !shift() || key(K_TAB) { ar = cr  ac = cc }
+                set_int("follow", 1)
+                animate()
+            }
+            if ctrl() && key(K_A) {
+                ur2, uc2 := used_area()
+                ar = 1  ac = 1  cr = ur2  cc = uc2
+                animate()
+            }
+            if key(K_DELETE) { act = "clear" }
+            if key(K_F2) || key(K_RETURN) {
+                if g_readonly == 0 { start_edit(cr, cc, edit_value(cr, cc))  editing = true }
+            } else if key(K_BACKSPACE) {
+                if g_readonly == 0 { start_edit(cr, cc, "")  editing = true }
+            } else if !ctrl() && mdk_typed() != "" && g_readonly == 0 {
+                start_edit(cr, cc, mdk_typed())
+                editing = true
+            }
+        }
+
+        // ---- the cells: only what fits is built ----
+        follow := state_int("follow", 0) == 1
+        set_int("follow", 0)
+        visible := int((mdk_win_h() - 44.0 - 50.0 - RH - STATUS_H - banners) / RH)
+        if visible < 1 { visible = 1 }
+        if !asking {
+            if shift() { left = left - int(mdk_wheel() * 1.0) } else { top = top - int(mdk_wheel() * 3.0) }
+        }
+        room := mdk_win_w() - HEAD_W
+        if follow {
+            if cr < top { top = cr }
+            if cr >= top + visible { top = cr - visible + 1 }
+            if cc < left { left = cc }
+            while left < cc {
+                need := 0.0
+                x := left
+                while x <= cc { need = need + float(col_width(x))  x = x + 1 }
+                if need <= room { break }
+                left = left + 1
+            }
+        }
+        top = clampi(top, 1, maxi(1, ROWS_MAX - visible + 1))
+        left = clampi(left, 1, COLS_MAX)
+        // the columns that are at least partly in view
+        last := left
+        used := float(col_width(left))
+        while last < COLS_MAX && used < room { last = last + 1  used = used + float(col_width(last)) }
+
+        // dragging the right edge of a header changes that column's width
+        resizing := state_int("resize", 0)
+        live := 0
+        if resizing > 0 {
+            live = clampi(state_int("resize:w", DEFAULT_W) + int(float(mdk_mouse_x()) - float(mdk_press_x())), MIN_W, MAX_W)
+            mdk_cursor(2)
+            if mdk_mouse_down() == 0 {
+                set_int("resize", 0)
+                if g_readonly == 0 { set_width(resizing, live) }
+                resizing = 0
+                animate()
+            } else { animate() }
+        }
+
+        head := row()
+        height(RH)
+            // where the cells begin, as last drawn
+            cells_top := 90.0 + banners
+            in_head := false
+            if head < g_prevn && prev_h(head) > 0.0 {
+                cells_top = prev_y(head) + prev_h(head)
+                in_head = float(mdk_press_y()) >= prev_y(head) && float(mdk_press_y()) < cells_top
+            }
+            corner := row()
+            width(HEAD_W)
+            height(RH)
+            center()
+            gap(4.0)
+            bg(C_SURFACE)
+                lb := row()
+                padxy(8.0, 2.0)
+                radius(5.0)
+                if hovered(lb) { bg(C_SURFACE2)  mdk_cursor(2) }
+                    text("<", 13.0)
+                end()
+                rb := row()
+                padxy(8.0, 2.0)
+                radius(5.0)
+                if hovered(rb) { bg(C_SURFACE2)  mdk_cursor(2) }
+                    text(">", 13.0)
+                end()
+            end()
+            if !busy && clicked(lb) { left = maxi(1, left - 1)  animate() }
+            if !busy && clicked(rb) { left = mini(COLS_MAX, left + 1)  animate() }
+            c := left
+            edge := HEAD_W
+            while c <= last {
+                w := col_width(c)
+                if c == resizing { w = live }
+                h := row()
+                width(float(w))
+                height(RH)
+                center()
+                clip()
+                bg(C_SURFACE)
+                spot("column " + col_name(c), h)
+                if c >= mini(ac, cc) && c <= maxi(ac, cc) { bg(C_SURFACE2) }
+                border(0.5, C_BORDER)
+                    text(col_name(c), 12.0)
+                    fg(C_MUTED)
+                end()
+                edge = edge + float(w)
+                near := float(mdk_mouse_x()) > edge - 6.0 && float(mdk_mouse_x()) < edge + 6.0
+                over_head := prev_rect_has(h, mdk_mouse_x(), mdk_mouse_y())
+                if over_head && near { mdk_cursor(2) }
+                if !busy && resizing == 0 && mdk_mouse_down() != 0 && state_int("dragging", 0) == 0 {
+                    px := float(mdk_press_x())
+                    if in_head && px > edge - 6.0 && px < edge + 6.0 {
+                        set_int("resize", c)
+                        set_int("resize:w", w)
+                        resizing = c
+                        live = w
+                        animate()
+                    }
+                }
+                if !busy && resizing == 0 && clicked(h) && !near {
+                    // the whole column, down to the last row in use
+                    ur3, uc3 := used_area()
+                    ac = c  cc = c  cr = 1  ar = maxi(1, ur3)
+                    animate()
+                }
+                c = c + 1
+            }
+        end()
+        r := top
+        while r < top + visible && r <= ROWS_MAX {
+            row()
+            height(RH)
+                num_ := row()
+                width(HEAD_W)
+                height(RH)
+                center()
+                bg(C_SURFACE)
+                if r >= mini(ar, cr) && r <= maxi(ar, cr) { bg(C_SURFACE2) }
+                    text(str(r), 12.0)
+                    fg(C_MUTED)
+                end()
+                if !busy && clicked(num_) {
+                    ur4, uc4 := used_area()
+                    ar = r  cr = r  cc = 1  ac = maxi(1, uc4)
+                    animate()
+                }
+                c = left
+                while c <= last {
+                    w2 := col_width(c)
+                    if c == resizing { w2 = live }
+                    i := row()
+                    width(float(w2))
+                    height(RH)
+                    padxy(7.0, 4.0)
+                    clip()
+                    if g_testing == 1 && c <= 6 && r < top + 12 { spot("cell " + col_name(c) + str(r), i) }
+                    if r >= mini(ar, cr) && r <= maxi(ar, cr) && c >= mini(ac, cc) && c <= maxi(ac, cc) { bg(C_SELECTION) }
+                    if r == cr && c == cc { border(2.0, GREEN) } else { border(0.5, GRID_LINE) }
+                    shown, right_side, bold_ := display_cell(r, c)
+                    if right_side { justify(J_END) }
+                        text(one_line(shown), 13.0)
+                        if bold_ { bold() }
+                        if has_prefix(shown, "#") { fg(C_DANGER) }
+                    end()
+                    if !busy && right_clicked(i) {
+                        if !(r >= mini(ar, cr) && r <= maxi(ar, cr) && c >= mini(ac, cc) && c <= maxi(ac, cc)) { cr = r  cc = c  ar = r  ac = c }
+                        set_int("menu", 1)
+                        set_f("menu:x", float(mdk_mouse_x()))
+                        set_f("menu:y", float(mdk_mouse_y()))
+                        animate()
+                    }
+                    if !busy && resizing == 0 && mdk_mouse_down() != 0 && prev_rect_has(i, mdk_mouse_x(), mdk_mouse_y()) && float(mdk_press_y()) >= cells_top {
+                        cr = r
+                        cc = c
+                        if state_int("dragging", 0) == 0 {
+                            set_int("dragging", 1)
+                            if !shift() { ar = r  ac = c }
+                        }
+                        animate()
+                    }
+                    c = c + 1
+                }
+            end()
+            r = r + 1
+        }
+        spacer()
+        row()
+        fillw()
+        height(STATUS_H)
+        padxy(12.0, 5.0)
+        gap(20.0)
+        bg(C_SURFACE)
+            text(selection_summary(mini(ar, cr), mini(ac, cc), maxi(ar, cr), maxi(ac, cc)), 13.0)
+            fg(C_MUTED)
+            spacer()
+            text(state_str("status", ""), 13.0)
+            fg(C_MUTED)
+            if is_dirty() { text("Unsaved changes", 13.0)  bold() } else { text("No unsaved changes", 13.0)  fg(C_MUTED) }
+        end()
+        if menu {
+            mx := float(state_f("menu:x", 0.0))
+            my := float(state_f("menu:y", 0.0))
+            if mx > mdk_win_w() - 200.0 { mx = mdk_win_w() - 200.0 }
+            if my > mdk_win_h() - 250.0 { my = mdk_win_h() - 250.0 }
+            box := col()
+            width(190.0)
+            padxy(0.0, 6.0)
+            radius(8.0)
+            bg(C_BG)
+            border(1.0, C_BORDER)
+            shadow(16.0, 0x00000040)
+            at(mx, my)
+                if menu_item("Cut", "Ctrl+X") { act = "cut" }
+                if menu_item("Copy", "Ctrl+C") { act = "copy" }
+                if menu_item("Paste", "Ctrl+V") { act = "paste" }
+                if menu_item("Clear", "Delete") { act = "clear" }
+                divider()
+                if menu_item("Bold", "Ctrl+B") { act = "bold" }
+                if menu_item("Sum", "") { act = "sum" }
+            end()
+            outside := (mdk_mouse_released() != 0 && !hovered(box)) || (mdk_right_pressed() != 0 && !hovered(box))
+            if act != "" || key(K_ESCAPE) || outside { set_int("menu", 0)  animate() }
+        }
+        if asking { dialog_view(m) }
+    end()
+
+    // a click on a button while typing first keeps what was typed
+    if act != "" && editing {
+        commit(state_int("edit:r", cr), state_int("edit:c", cc), state_str("fx", ""))
+        editing = false
+        blur()
+    }
+    if act != "" && state_str("modal", "") == "" {
+        r1 := mini(ar, cr)  r2 := maxi(ar, cr)
+        c1 := mini(ac, cc)  c2 := maxi(ac, cc)
+        edits_ := act == "undo" || act == "redo" || act == "cut" || act == "paste" || act == "clear" || act == "bold" || act == "num" || act == "eur" || act == "date" || act == "sum"
+        if edits_ && g_readonly == 1 { say("This file is open to look only.") } else {
+            if act == "new" { if !is_blank() { open_window("--new") } }
+            if act == "open" { picker_open("open") }
+            if act == "save" { if g_readonly == 1 { say("This file is open to look only. Use Save as for a copy.") } else { do_save() } }
+            if act == "saveas" { picker_open("save") }
+            if act == "undo" { undo() }
+            if act == "redo" { redo() }
+            if act == "copy" || act == "cut" {
+                clip := copy_area(r1, c1, r2, c2)
+                if clip == "" && area_cells(r1, c1, r2, c2) > MAX_CHANGE { say("Select fewer cells (20,000 at most)") } else {
+                    mdk_set_clipboard(clip)
+                    said := "Copied "
+                    if act == "cut" { x1 := clear_area(r1, c1, r2, c2)  said = "Cut " }
+                    say(said + str(area_cells(r1, c1, r2, c2)) + " cells")
+                }
+            }
+            if act == "paste" {
+                note, nr, nc2 := paste_at(r1, c1, mdk_clipboard())
+                if note != "" { say(note) } else { say("Pasted") }
+                if nr > 0 { ar = r1  ac = c1  cr = mini(ROWS_MAX, r1 + nr - 1)  cc = mini(COLS_MAX, c1 + nc2 - 1) }
+            }
+            if act == "clear" { note2 := clear_area(r1, c1, r2, c2)  if note2 != "" { say(note2) } }
+            if act == "bold" || act == "num" || act == "eur" || act == "date" { note3 := format_area(r1, c1, r2, c2, act)  if note3 != "" { say(note3) } }
+            if act == "sum" {
+                note4, to := sum_area(r1, c1, r2, c2)
+                if note4 != "" { say(note4) }
+                if to > 0 { cr = to  ar = to  set_int("follow", 1) }
+            }
+            if act == "find" { set_int("finding", 1)  focus("find") }
+        }
+        animate()
+    }
+    if mdk_mouse_down() == 0 { set_int("dragging", 0) }
+    set_int("top", top)
+    set_int("left", left)
+    set_int("cr", cr)  set_int("cc", cc)  set_int("ar", ar)  set_int("ac", ac)
+    set_int("editing", 0)
+    if editing { set_int("editing", 1) }
+}
+
+func light_theme() {
+    C_BG = 0xFFFFFFFF  C_SURFACE = 0xF4F3F9FF  C_TEXT = 0x1C1C26FF  C_MUTED = 0x5F5F73FF
+    C_ACCENT = GREEN  C_ACCENT_HI = 0x258C60FF  C_ACCENT_LO = 0x185F40FF  C_BORDER = 0xD9D7E6FF
+    C_SURFACE2 = 0xE9E8F1FF  C_INPUT = 0xFFFFFFFF  C_SELECTION = 0x1F7A5240
+}
+
+func view() {
+    light_theme()
+    guard_close(true)
+    g_spots = ""
+    if env("SHEETS_SPOTS") != "" { g_testing = 1 }
+    if state_int("booted", 0) == 0 {
+        set_int("booted", 1)
+        init_names()
+        set_str("screen", "start")
+        a := argument()
+        if a == "--new" { load_new() } else if a != "" && !has_prefix(a, "--") { ask_open(absolute(a)) }
+        animate()
+        return
+    }
+    if close_asked() {
+        // what is being typed counts as work: it goes into the sheet first
+        if g_loaded == 1 && state_int("editing", 0) == 1 {
+            set_int("editing", 0)
+            set_cell(state_int("edit:r", 1), state_int("edit:c", 1), state_str("fx", ""))
+            blur()
+        }
+        if g_loaded == 0 || !is_dirty() {
+            if g_loaded == 1 { drop_journal() }
+            close_answer(true)
+        } else if state_str("modal", "") == "" && state_int("quit_after_save", 0) == 0 {
+            modal("close")
+        }
+    }
+
+    screen := state_str("screen", "start")
+    if screen == "grid" {
+        grid_view()
+    } else {
+        col()
+        size(mdk_win_w(), mdk_win_h())
+            if screen == "csv" { csv_view() } else { start_view() }
+            m := state_str("modal", "")
+            if m != "" { dialog_view(m) }
+        end()
+    }
+    keep_journal()
+    if g_loaded == 1 {
+        mark := ""
+        if is_dirty() { mark = "• " }
+        window_title(mark + doc_title() + " — " + APP)
+    } else {
+        window_title(APP)
+    }
+    if env("SHEETS_DUMP") != "" { dump() }
+}
+
+// test hook: what the window holds, written after each frame
+func dump() {
+    out := []string{"screen " + state_str("screen", "") + " modal " + state_str("modal", "") + " loaded " + str(g_loaded)}
+    if g_loaded == 1 {
+        out = append(out, "cursor " + col_name(state_int("cc", 1)) + str(state_int("cr", 1)) + " editing " + str(state_int("editing", 0)) + " undo " + str(g_undo_at) + "/" + str(g_undo_end) + " dirty " + str(is_dirty()))
+        out = append(out, "path " + g_path)
+        n := 0
+        for k, v := range g_over {
+            n = n + 1
+            if len(g_over) <= 60 {
+                name := "width " + col_name(0 - k)
+                if k > 0 { name = col_name(k % 100) + str((k % STYLE_KEYS) / 100) }
+                if k >= STYLE_KEYS { name = "style " + col_name(k % 100) + str((k - STYLE_KEYS) / 100) }
+                out = append(out, name + "=" + v)
+            }
+        }
+        out = append(out, "changes " + str(n))
+    }
+    out = append(out, g_spots + "status " + state_str("status", ""))
+    out = append(out, "problem " + state_str("problem", ""))
+    w := write_file(env("SHEETS_DUMP"), join(out, "\n") + "\n")
+}

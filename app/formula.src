@@ -1,0 +1,481 @@
+// formula.src — calculating formulas. The document gives each cell through
+// cell_input(r, c) (doc.src); results of numbers and errors are cached until
+// the next change.
+//
+// Supported: + - * / & %, comparisons, brackets, text in quotes, references
+// and ranges (with $), SUM AVERAGE MIN MAX COUNT ROUND IF. Anything else gives
+// #NAME? — never a guess.
+
+var V_EMPTY = 0
+var V_NUM = 1
+var V_TEXT = 2
+var V_BOOL = 3
+var V_ERR = 4
+
+type Val struct { kind int  num float  text string }
+
+// error codes cached as numbers
+var ERR_TEXTS = []string{"#ERROR!", "#NAME?", "#DIV/0!", "#VALUE!", "#CIRCULAR!", "#REF!"}
+
+func v_num(x) { return Val{kind: 1, num: x, text: ""} }
+func v_text(s) { return Val{kind: 2, num: 0.0, text: s} }
+func v_bool(b) { x := 0.0  if b { x = 1.0 }  return Val{kind: 3, num: x, text: ""} }
+func v_empty() { return Val{kind: 0, num: 0.0, text: ""} }
+func v_err(s) { return Val{kind: 4, num: 0.0, text: s} }
+
+// ---- cache and the stack that replaces deep recursion ----
+// A chain of thousands of formulas (a running total) would overflow the call
+// stack. Past MAX_DEPTH the evaluation gives up with "~deep" and names the cell
+// it needed; formula_value computes that one first and tries again.
+var MAX_DEPTH = 150
+var g_cache_state = make(map[int]int)     // 1 number, 2 error, 3 bool, 9 in progress
+var g_cache_num = make(map[int]float)
+var g_cached_keys = make(map[int]int)     // index -> key, to empty the cache
+var g_cached = 0
+var g_need = 0
+
+func cache_clear() {
+    i := 0
+    while i < g_cached {
+        k := g_cached_keys[i]
+        delete(g_cache_state, k)
+        delete(g_cache_num, k)
+        i = i + 1
+    }
+    g_cached = 0
+}
+
+func cache_put(k, state, x) {
+    g_cache_state[k] = state
+    g_cache_num[k] = x
+    g_cached_keys[g_cached] = k
+    g_cached = g_cached + 1
+}
+
+func err_code(s) {
+    i := 0
+    while i < len(ERR_TEXTS) { if ERR_TEXTS[i] == s { return i }  i = i + 1 }
+    return 0
+}
+
+// the value of cell (r, c) seen from `depth` formulas deep
+func value_at(r, c, depth) (v) {
+    kind, body := cell_input(r, c)
+    if kind != "f" {
+        v = v_empty()
+        if kind == "n" || kind == "d" { v = v_num(parse_float(body)) } else if kind == "t" { v = v_text(body) } else if kind == "b" { v = v_bool(body == "1") } else if kind == "e" { v = v_err(body) }
+        return
+    }
+    k := r * 100 + c
+    if has(g_cache_state, k) {
+        st := g_cache_state[k]
+        if st == 1 { v = v_num(g_cache_num[k])  return }
+        if st == 2 { v = v_err(ERR_TEXTS[int(g_cache_num[k])])  return }
+        if st == 3 { v = v_bool(g_cache_num[k] != 0.0)  return }
+        if st == 9 { v = v_err("#CIRCULAR!")  return }
+    }
+    if depth >= MAX_DEPTH {
+        g_need = k
+        v = v_err("~deep")
+        return
+    }
+    cache_put(k, 9, 0.0)
+    v = eval_formula(body, depth + 1)
+    if v.kind == V_ERR && v.text == "~deep" { delete(g_cache_state, k)  return }
+    if v.kind == V_NUM { g_cache_state[k] = 1  g_cache_num[k] = v.num } else if v.kind == V_ERR { g_cache_state[k] = 2  g_cache_num[k] = float(err_code(v.text)) } else if v.kind == V_BOOL { g_cache_state[k] = 3  g_cache_num[k] = v.num } else { delete(g_cache_state, k) }
+}
+
+// the value of a cell, however long the chain behind it
+func formula_value(r, c) (v) {
+    v = value_at(r, c, 0)
+    if !(v.kind == V_ERR && v.text == "~deep") { return }
+    stack := []int{r * 100 + c, g_need}
+    waiting := make(map[int]int)
+    waiting[r * 100 + c] = 1
+    rounds := 0
+    while len(stack) > 0 && rounds < 2000000 {
+        rounds = rounds + 1
+        top := stack[len(stack) - 1]
+        waiting[top] = 1
+        w := value_at(top / 100, top % 100, 0)
+        if w.kind == V_ERR && w.text == "~deep" {
+            if has(waiting, g_need) {
+                // a loop longer than MAX_DEPTH
+                cache_put(g_need, 2, float(err_code("#CIRCULAR!")))
+            } else { stack = append(stack, g_need) }
+        } else {
+            delete(waiting, top)
+            if len(stack) == 1 { v = w  return }
+            stack = stack[0:len(stack) - 1]
+        }
+    }
+    v = v_err("#CIRCULAR!")
+}
+
+// ---- parser and evaluator over the formula's bytes ----
+func eval_formula(f, depth) (v) {
+    b := bytes(f)
+    v, p := p_compare(b, 0, depth)
+    p = skip_ws(b, p)
+    if p < len(b) && !(v.kind == V_ERR) { v = v_err("#ERROR!") }
+}
+
+func skip_ws(b, p) {
+    while p < len(b) && (byte_at(b, p) == 32 || byte_at(b, p) == 10) { p = p + 1 }
+    return p
+}
+
+func ch(b, p) { if p < len(b) { return byte_at(b, p) }  return 0 }
+
+// numbers for arithmetic: empty is 0; text that reads as a number counts
+func to_number(v) (x, bad) {
+    x = v.num
+    bad = v_empty()
+    if v.kind == V_ERR { bad = v  return }
+    if v.kind == V_TEXT {
+        t := trim(v.text)
+        if plain_number(t) || comma_number(t) { x = parse_float(replace(t, ",", ".")) } else { bad = v_err("#VALUE!") }
+    }
+}
+
+func to_text(v) {
+    if v.kind == V_NUM { return general(v.num) }
+    if v.kind == V_BOOL { if v.num != 0.0 { return "TRUE" }  return "FALSE" }
+    return v.text
+}
+
+func p_compare(b, p, depth) (v, q) {
+    v, q = p_concat(b, p, depth)
+    q = skip_ws(b, q)
+    c := ch(b, q)
+    if c != 61 && c != 60 && c != 62 { return }
+    op := ""
+    if c == 61 { op = "="  q = q + 1 } else if c == 60 {
+        if ch(b, q + 1) == 62 { op = "<>"  q = q + 2 } else if ch(b, q + 1) == 61 { op = "<="  q = q + 2 } else { op = "<"  q = q + 1 }
+    } else {
+        if ch(b, q + 1) == 61 { op = ">="  q = q + 2 } else { op = ">"  q = q + 1 }
+    }
+    w, q2 := p_concat(b, q, depth)
+    q = q2
+    if v.kind == V_ERR { return }
+    if w.kind == V_ERR { v = w  return }
+    less := false
+    same := false
+    if v.kind == V_TEXT && w.kind == V_TEXT {
+        a1 := to_lower(v.text)
+        a2 := to_lower(w.text)
+        less = a1 < a2
+        same = a1 == a2
+    } else {
+        x, bad := to_number(v)
+        if bad.kind == V_ERR { v = bad  return }
+        y, bad2 := to_number(w)
+        if bad2.kind == V_ERR { v = bad2  return }
+        less = x < y
+        same = x == y
+    }
+    r := false
+    if op == "=" { r = same } else if op == "<>" { r = !same } else if op == "<" { r = less } else if op == "<=" { r = less || same } else if op == ">" { r = !less && !same } else { r = !less }
+    v = v_bool(r)
+}
+
+func p_concat(b, p, depth) (v, q) {
+    v, q = p_add(b, p, depth)
+    while true {
+        q = skip_ws(b, q)
+        if ch(b, q) != 38 { return }
+        w, q2 := p_add(b, q + 1, depth)
+        q = q2
+        if v.kind != V_ERR { if w.kind == V_ERR { v = w } else { v = v_text(to_text(v) + to_text(w)) } }
+    }
+}
+
+func arith(v, w, op) (out) {
+    if v.kind == V_ERR { out = v  return }
+    if w.kind == V_ERR { out = w  return }
+    x, bad := to_number(v)
+    if bad.kind == V_ERR { out = bad  return }
+    y, bad2 := to_number(w)
+    if bad2.kind == V_ERR { out = bad2  return }
+    if op == 43 { out = v_num(x + y) } else if op == 45 { out = v_num(x - y) } else if op == 42 { out = v_num(x * y) } else {
+        if y == 0.0 { out = v_err("#DIV/0!") } else { out = v_num(x / y) }
+    }
+}
+
+func p_add(b, p, depth) (v, q) {
+    v, q = p_mul(b, p, depth)
+    while true {
+        q = skip_ws(b, q)
+        op := ch(b, q)
+        if op != 43 && op != 45 { return }
+        w, q2 := p_mul(b, q + 1, depth)
+        q = q2
+        v = arith(v, w, op)
+    }
+}
+
+func p_mul(b, p, depth) (v, q) {
+    v, q = p_unary(b, p, depth)
+    while true {
+        q = skip_ws(b, q)
+        op := ch(b, q)
+        if op != 42 && op != 47 { return }
+        w, q2 := p_unary(b, q + 1, depth)
+        q = q2
+        v = arith(v, w, op)
+    }
+}
+
+func p_unary(b, p, depth) (v, q) {
+    p = skip_ws(b, p)
+    c := ch(b, p)
+    if c == 45 || c == 43 {
+        v, q = p_unary(b, p + 1, depth)
+        if c == 45 { v = arith(v_num(0.0), v, 45) }
+        return
+    }
+    v, q = p_primary(b, p, depth)
+    q = skip_ws(b, q)
+    if ch(b, q) == 37 {
+        v = arith(v, v_num(100.0), 47)
+        q = q + 1
+    }
+}
+
+// a reference at p: [$]LETTERS[$]DIGITS. q = p when there is none.
+func ref_at(b, p) (col, row, q) {
+    col = 0
+    row = 0
+    q = p
+    i := p
+    if ch(b, i) == 36 { i = i + 1 }
+    letters := 0
+    while true {
+        c := ch(b, i)
+        if c >= 97 && c <= 122 { c = c - 32 }
+        if c < 65 || c > 90 { break }
+        col = col * 26 + c - 64
+        letters = letters + 1
+        i = i + 1
+    }
+    if letters == 0 || letters > 3 { col = 0  return }
+    if ch(b, i) == 36 { i = i + 1 }
+    digits := 0
+    while ch(b, i) >= 48 && ch(b, i) <= 57 && digits < 8 { row = row * 10 + ch(b, i) - 48  digits = digits + 1  i = i + 1 }
+    if digits == 0 || row == 0 { col = 0  row = 0  return }
+    c2 := ch(b, i)
+    if (c2 >= 65 && c2 <= 90) || (c2 >= 97 && c2 <= 122) || c2 == 40 || c2 == 95 { col = 0  row = 0  return }
+    q = i
+}
+
+func p_primary(b, p, depth) (v, q) {
+    p = skip_ws(b, p)
+    c := ch(b, p)
+    q = p
+    if c >= 48 && c <= 57 || c == 46 {
+        i := p
+        while ch(b, i) >= 48 && ch(b, i) <= 57 || ch(b, i) == 46 { i = i + 1 }
+        if (ch(b, i) == 69 || ch(b, i) == 101) && (ch(b, i + 1) >= 48 && ch(b, i + 1) <= 57 || ch(b, i + 1) == 45 || ch(b, i + 1) == 43) {
+            i = i + 2
+            while ch(b, i) >= 48 && ch(b, i) <= 57 { i = i + 1 }
+        }
+        v = v_num(parse_float(bytes_str(bytes_sub(b, p, i))))
+        q = i
+        return
+    }
+    if c == 34 {
+        parts := []string{}
+        i := p + 1
+        from := i
+        while i < len(b) {
+            if ch(b, i) == 34 {
+                if ch(b, i + 1) == 34 { parts = append(parts, bytes_str(bytes_sub(b, from, i + 1)))  i = i + 2  from = i  continue }
+                parts = append(parts, bytes_str(bytes_sub(b, from, i)))
+                v = v_text(join(parts, ""))
+                q = i + 1
+                return
+            }
+            i = i + 1
+        }
+        v = v_err("#ERROR!")
+        q = len(b)
+        return
+    }
+    if c == 40 {
+        v, q = p_compare(b, p + 1, depth)
+        q = skip_ws(b, q)
+        if ch(b, q) != 41 { v = v_err("#ERROR!")  q = len(b)  return }
+        q = q + 1
+        return
+    }
+    col, row, after := ref_at(b, p)
+    if after > p {
+        q = after
+        if ch(b, after) == 58 {
+            // a range is only a value inside a function
+            _, _, a2 := ref_at(b, after + 1)
+            q = a2
+            v = v_err("#VALUE!")
+            return
+        }
+        if col > 26 || row > 20000 + 1 { v = v_empty()  return }
+        v = value_at(row, col, depth)
+        return
+    }
+    i := p
+    while true {
+        x := ch(b, i)
+        if (x >= 65 && x <= 90) || (x >= 97 && x <= 122) || x == 46 || x == 95 || (x >= 48 && x <= 57) { i = i + 1  continue }
+        break
+    }
+    if i == p { v = v_err("#ERROR!")  q = len(b)  return }
+    name := to_upper(bytes_str(bytes_sub(b, p, i)))
+    if ch(b, i) != 40 {
+        q = i
+        if name == "TRUE" { v = v_bool(true) } else if name == "FALSE" { v = v_bool(false) } else if ch(b, i) == 33 { v = v_err("#REF!")  q = len(b) } else { v = v_err("#NAME?") }
+        return
+    }
+    v, q = p_call(b, name, i + 1, depth)
+}
+
+type Agg struct { count int  total float  low float  high float  err string }
+
+func agg_add(a, v, from_range) (out) {
+    out = a
+    if v.kind == V_ERR { if out.err == "" { out.err = v.text }  return }
+    x := v.num
+    if from_range {
+        if v.kind != V_NUM { return }
+    } else {
+        if v.kind == V_EMPTY { return }
+        y, bad := to_number(v)
+        if bad.kind == V_ERR { if out.err == "" { out.err = bad.text }  return }
+        x = y
+    }
+    if out.count == 0 || x < out.low { out.low = x }
+    if out.count == 0 || x > out.high { out.high = x }
+    out.total = out.total + x
+    out.count = out.count + 1
+}
+
+func p_call(b, name, p, depth) (v, q) {
+    known := name == "SUM" || name == "AVERAGE" || name == "MIN" || name == "MAX" || name == "COUNT" || name == "ROUND" || name == "IF"
+    a := Agg{count: 0, total: 0.0, low: 0.0, high: 0.0, err: ""}
+    args := []Val{}
+    q = skip_ws(b, p)
+    while ch(b, q) != 41 {
+        c1, r1, after := ref_at(b, q)
+        is_range := false
+        if after > q && ch(b, after) == 58 {
+            c2, r2, end2 := ref_at(b, after + 1)
+            if end2 > after + 1 {
+                is_range = true
+                q = end2
+                lo_r := r1  hi_r := r2
+                if lo_r > hi_r { lo_r = r2  hi_r = r1 }
+                lo_c := c1  hi_c := c2
+                if lo_c > hi_c { lo_c = c2  hi_c = c1 }
+                if hi_r > 20001 { hi_r = 20001 }
+                if hi_c > 26 { hi_c = 26 }
+                rr := lo_r
+                while rr <= hi_r {
+                    cc := lo_c
+                    while cc <= hi_c {
+                        w := value_at(rr, cc, depth)
+                        if w.kind == V_ERR && w.text == "~deep" { v = w  q = len(b)  return }
+                        a = agg_add(a, w, true)
+                        cc = cc + 1
+                    }
+                    rr = rr + 1
+                }
+                args = append(args, v_err("#VALUE!"))
+            }
+        }
+        if !is_range {
+            // a lone reference counts like a one-cell range: its text is skipped
+            lone := false
+            if after > q {
+                z := skip_ws(b, after)
+                lone = ch(b, z) == 44 || ch(b, z) == 59 || ch(b, z) == 41
+            }
+            w, q2 := p_compare(b, q, depth)
+            q = q2
+            if w.kind == V_ERR && w.text == "~deep" { v = w  q = len(b)  return }
+            args = append(args, w)
+            a = agg_add(a, w, lone)
+        }
+        q = skip_ws(b, q)
+        s := ch(b, q)
+        if s == 44 || s == 59 { q = skip_ws(b, q + 1)  continue }
+        if s != 41 { v = v_err("#ERROR!")  q = len(b)  return }
+    }
+    q = q + 1
+    if !known { v = v_err("#NAME?")  return }
+    if name == "IF" {
+        if len(args) < 2 || len(args) > 3 { v = v_err("#ERROR!")  return }
+        x, bad := to_number(args[0])
+        if bad.kind == V_ERR { v = bad  return }
+        if x != 0.0 { v = args[1] } else if len(args) == 3 { v = args[2] } else { v = v_bool(false) }
+        return
+    }
+    if name == "ROUND" {
+        if len(args) < 1 || len(args) > 2 { v = v_err("#ERROR!")  return }
+        x, bad := to_number(args[0])
+        if bad.kind == V_ERR { v = bad  return }
+        places := 0.0
+        if len(args) == 2 { y, bad2 := to_number(args[1])  if bad2.kind == V_ERR { v = bad2  return }  places = y }
+        m := pow(10.0, floor(places))
+        scaled := x * m
+        // halves away from zero; the nudge keeps 2.675 -> 2.68 despite binary
+        nudge := 0.0000001
+        if scaled < 0.0 { v = v_num(0.0 - floor(0.0 - scaled + 0.5 + nudge) / m) } else { v = v_num(floor(scaled + 0.5 + nudge) / m) }
+        return
+    }
+    if name == "COUNT" { v = v_num(float(a.count))  return }
+    if a.err != "" { v = v_err(a.err)  return }
+    if name == "SUM" { v = v_num(a.total) } else if name == "AVERAGE" { if a.count == 0 { v = v_err("#DIV/0!") } else { v = v_num(a.total / float(a.count)) } } else if name == "MIN" { v = v_num(a.low) } else { v = v_num(a.high) }
+}
+
+// ---- number text ----
+// does s read as a number that survives being stored as one? A leading zero,
+// an exponent or more than 15 digits mean a code, which stays text.
+func plain_number(s) {
+    b := bytes(s)
+    n := len(b)
+    if n == 0 || n > 17 { return false }
+    i := 0
+    if byte_at(b, 0) == 45 { i = 1 }
+    digits := 0
+    dots := 0
+    lead := i
+    while i < n {
+        c := byte_at(b, i)
+        if c >= 48 && c <= 57 { digits = digits + 1 } else if c == 46 { dots = dots + 1 } else { return false }
+        i = i + 1
+    }
+    if digits == 0 || digits > 15 || dots > 1 { return false }
+    if byte_at(b, n - 1) == 46 || byte_at(b, lead) == 46 { return false }
+    if n - lead > 1 && byte_at(b, lead) == 48 && byte_at(b, lead + 1) != 46 { return false }
+    return true
+}
+
+// 12,50 — the decimal comma
+func comma_number(s) {
+    if index(s, ".") >= 0 { return false }
+    p := split(s, ",")
+    if len(p) != 2 || len(p[1]) == 0 { return false }
+    return plain_number(p[0] + "." + p[1])
+}
+
+// a result as text: up to 10 decimals, no trailing zeros. json() writes every
+// digit a float needs; str() would cut to six.
+func general(x) {
+    if x != x { return "#VALUE!" }
+    if x == floor(x) && x < 1000000000000000.0 && x > -1000000000000000.0 { return str(int(x)) }
+    if x < 100000.0 && x > -100000.0 {
+        y := round(x * 10000000000.0) / 10000000000.0
+        return json(y)
+    }
+    if x < 1000000000000.0 && x > -1000000000000.0 { return json(round(x * 1000000.0) / 1000000.0) }
+    return json(x)
+}

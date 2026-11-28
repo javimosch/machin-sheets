@@ -1,0 +1,38 @@
+// package.src — the parts of a new, empty workbook (also what a CSV opens into)
+
+var NS_MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+
+func part(name, body) { return Entry{name: name, data: bytes("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n" + body)} }
+
+func new_parts(sheet_data) {
+    es := []Entry{}
+    es = append(es, part("[Content_Types].xml", "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/><Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/><Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/></Types>"))
+    es = append(es, part("_rels/.rels", "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>"))
+    es = append(es, part("xl/workbook.xml", "<workbook xmlns=\"" + NS_MAIN + "\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"Sheet1\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"))
+    es = append(es, part("xl/_rels/workbook.xml.rels", "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/></Relationships>"))
+    es = append(es, part("xl/styles.xml", "<styleSheet xmlns=\"" + NS_MAIN + "\"><fonts count=\"1\"><font><sz val=\"11\"/><name val=\"Calibri\"/></font></fonts><fills count=\"2\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill></fills><borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs><cellXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/></cellXfs><cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles></styleSheet>"))
+    es = append(es, part("xl/worksheets/sheet1.xml", "<worksheet xmlns=\"" + NS_MAIN + "\">" + sheet_data + "</worksheet>"))
+    return es
+}
+
+// rows of a CSV as sheet data: plain numbers as numbers (their text kept
+// exactly), everything else as text
+func csv_sheet_data(rows, comma) {
+    out := []string{}
+    r := 0
+    while r < len(rows) {
+        cells := []string{}
+        c := 0
+        while c < len(rows[r].cells) {
+            v := rows[r].cells[c]
+            if v != "" {
+                ref := col_name(c + 1) + str(r + 1)
+                if plain_number(v) && !comma { cells = append(cells, cell_xml("", ref, 0, "number", v)) } else if comma && comma_number(v) { cells = append(cells, cell_xml("", ref, 0, "number", replace(v, ",", "."))) } else if comma && plain_number(v) && index(v, ".") < 0 { cells = append(cells, cell_xml("", ref, 0, "number", v)) } else { cells = append(cells, cell_xml("", ref, 0, "text", v)) }
+            }
+            c = c + 1
+        }
+        if len(cells) > 0 { out = append(out, "<row r=\"" + str(r + 1) + "\">" + join(cells, "") + "</row>") }
+        r = r + 1
+    }
+    return "<sheetData>" + join(out, "") + "</sheetData>"
+}

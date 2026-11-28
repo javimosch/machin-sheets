@@ -1,0 +1,123 @@
+name: release
+
+# Cut a release by pushing a version tag on a commit of master that passed CI.
+# Builds natively for linux/amd64 and linux/arm64 on Ubuntu 22.04 (glibc is
+# only compatible forwards), tests each binary, and attaches it with
+# SHA256SUMS.txt. Asset names match machin-365's catalog.json.
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write # create releases and upload assets
+  actions: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            arch: amd64
+          - runner: ubuntu-22.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+          cache: false
+
+      - name: Install build and test deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake pkg-config \
+            libfreetype6-dev libharfbuzz-dev libgl1-mesa-dev libssl-dev zlib1g-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
+            libxi-dev libxinerama-dev libwayland-dev wayland-protocols \
+            libxkbcommon-dev libxss-dev libxtst-dev \
+            xvfb x11-utils xclip imagemagick libxtst6 libgl1-mesa-dri fonts-dejavu-core
+
+      - name: Compiler and toolkit
+        run: ci/toolchain.sh /tmp/tc >> "$GITHUB_ENV"
+
+      - name: Unit tests
+        run: |
+          mkdir -p /tmp/unit
+          T=/tmp/unit test/run.sh
+
+      - name: Build
+        run: ./build.sh "$PWD/dist/machin-sheets-linux-${{ matrix.arch }}"
+
+      # fail the release if the binary needs a glibc newer than 22.04's 2.35
+      - name: Check glibc requirement
+        run: |
+          set -euo pipefail
+          BIN="dist/machin-sheets-linux-${{ matrix.arch }}"
+          MAX=$(objdump -T "$BIN" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' \
+            | sed 's/^GLIBC_//' | sort -uV | tail -1 || true)
+          echo "highest glibc symbol required: ${MAX:-none}"
+          if [ -n "$MAX" ] && \
+             [ "$(printf '%s\n%s\n' "$MAX" 2.35 | sort -V | tail -1)" != "2.35" ]; then
+            echo "::error::$BIN requires GLIBC_$MAX, above the Ubuntu 22.04 floor"
+            exit 1
+          fi
+
+      - name: Window tests on the binary being released
+        run: /usr/bin/python3 -I test/window.py "dist/machin-sheets-linux-${{ matrix.arch }}"
+
+      - name: Check it starts on a clean 22.04 and 24.04
+        run: ci/check-starts.sh "dist/machin-sheets-linux-${{ matrix.arch }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: machin-sheets-linux-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # a tag push is not protected: prove the commit is on master and that CI
+      # passed on it before anything is published
+      - name: Verify the tag is on master and CI passed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          SHA="${GITHUB_SHA}"
+          git fetch --quiet origin master
+          if ! git merge-base --is-ancestor "$SHA" origin/master; then
+            echo "::error::$SHA is not on master: not releasing it."
+            exit 1
+          fi
+          CONCLUSION=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs?head_sha=${SHA}&status=completed" \
+            --jq '[.workflow_runs[] | select(.name == "ci")] | first | .conclusion // "none"')
+          if [ "$CONCLUSION" != "success" ]; then
+            echo "::error::CI for $SHA is '${CONCLUSION}', not 'success'."
+            exit 1
+          fi
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          ( cd dist && sha256sum machin-sheets-* > SHA256SUMS.txt && ls -l )
+          gh release create "$TAG" dist/* --title "machin-sheets $TAG" --notes-file docs/release-notes.md

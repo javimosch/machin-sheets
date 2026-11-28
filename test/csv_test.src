@@ -1,0 +1,67 @@
+// every sample CSV opens, and saving it unchanged gives the same bytes
+func tmp(n) { return env("T") + "/" + n }
+func roundtrip(name, sep, comma) {
+    g_force_sep = ""
+    g_force_comma = -1
+    src := "test/samples/" + name
+    err := open_path(src)
+    assert_eq_str(err, "", name + " opens")
+    assert_eq_str(g_csv.sep, sep, name + " separator")
+    assert(g_csv.comma == comma, name + " decimal mark")
+    assert(save_to(tmp("out-" + name)) == "", name + " saves")
+    assert_eq_str(to_hex(sha256_bytes(read_file_bytes(tmp("out-" + name)))), to_hex(sha256_bytes(read_file_bytes(src))), name + " saved unchanged is byte for byte")
+}
+// one window holds one document; a test that opens another starts clean
+func forget() {
+    old := []int{}
+    for k, v := range g_over { old = append(old, k) }
+    i := 0
+    while i < len(old) { delete(g_over, old[i])  i = i + 1 }
+}
+func main() {
+    init_names()
+    roundtrip("budget-comma.csv", ",", false)
+    roundtrip("budget-semicolon.csv", ";", true)
+    roundtrip("contacts-tricky.csv", ",", false)
+    // a file that quotes everything, with uneven rows, saved after one edit
+    q := "\"a\",\"b\",\"c\"\n\"1\"\n\n\"x\",\"y\"\n,,\n"
+    write_file(tmp("quoted.csv"), q)
+    g_force_sep = ""
+    assert_eq_str(open_path(tmp("quoted.csv")), "", "quoted opens")
+    set_cell(4, 2, "z")
+    assert_eq_str(save_to(tmp("quoted-out.csv")), "", "quoted saves")
+    assert_eq_str(read_file(tmp("quoted-out.csv")), replace(q, "\"y\"", "z"), "only the edited field changes")
+    forget()
+    // formulas Excel stores once for a whole column: overwriting the first cell
+    // must leave the others with a formula of their own
+    data := "<sheetData><row r=\"1\"><c r=\"A1\"><v>1</v></c><c r=\"B1\"><f t=\"shared\" ref=\"B1:B3\" si=\"0\">A1*2</f><v>2</v></c></row><row r=\"2\"><c r=\"A2\"><v>2</v></c><c r=\"B2\"><f t=\"shared\" si=\"0\"/><v>4</v></c></row><row r=\"3\"><c r=\"A3\"><v>3</v></c><c r=\"B3\"><f t=\"shared\" si=\"0\"/><v>6</v></c></row></sheetData><mergeCells count=\"1\"><mergeCell ref=\"D1:E1\"/></mergeCells>"
+    assert_eq_str(open_bytes(zipup(new_parts(data))), "", "shared formulas open")
+    assert(len(g_notes) == 1 && index(g_notes[0], "merged") > 0, "merged cells are announced")
+    assert_eq_str(edit_value(3, 2), "=A3*2", "a dependent reads its formula")
+    set_cell(1, 2, "99")
+    assert_eq_str(shown_text(2, 2) + " " + shown_text(3, 2), "4 6", "dependents still calculate")
+    out, oerr := build_xlsx()
+    parts, perr := unzip(out)
+    xml := bytes_str(parts[entry_index(parts, "xl/worksheets/sheet1.xml")].data)
+    assert(index(xml, "<f>A2*2</f>") > 0 && index(xml, "<f>A3*2</f>") > 0 && index(xml, "si=\"0\"") < 0, "each has its own formula in the file")
+    assert(index(xml, "<mergeCell ref=\"D1:E1\"/>") > 0, "the merge stays")
+    forget()
+    // damaged sheets are refused, never half read
+    assert_eq_str(open_bytes(zipup(new_parts("<sheetData><row r=\"1\"><c r=\"A1\"><v>1</v></c></c></c></row></sheetData>"))), "the first sheet cannot be read", "a stray </c>")
+    assert_eq_str(open_bytes(zipup(new_parts("<sheetData><row r=\"1\"><c r=\"A1\"><v>1</v></c>"))), "the first sheet cannot be read", "cut short")
+    assert_eq_str(open_bytes(zipup(new_parts("<sheetData><row r=\"1\"><c r=\"B1\"/><c r=\"A1\"/></row></sheetData>"))), "the cells of the first sheet are out of order", "cells out of order")
+    assert_eq_str(open_bytes(zipup(new_parts("<sheetData><row r=\"2\"/><row r=\"1\"/></sheetData>"))), "the rows of the first sheet are out of order", "rows out of order")
+    // Windows-1252 from Excel: accents and the euro sign are read, and kept
+    latin := from_hex("4e6f6d3b50726978" + "0a" + "436166e93b313220800a")
+    w := write_file_bytes(tmp("latin.csv"), latin)
+    assert_eq_str(open_path(tmp("latin.csv")), "", "latin opens")
+    assert_eq_str(shown_text(2, 1), "Café", "accents read")
+    assert_eq_str(save_to(tmp("latin-out.csv")), "", "latin saves")
+    assert_eq_str(to_hex(read_file_bytes(tmp("latin-out.csv"))), to_hex(latin), "latin is byte for byte")
+    assert_eq_str(csv_sep("a\tb\tc\n1;2\t3\t4\n"), "\t", "tab")
+    rows, used, comma := csv_peek("test/samples/budget-semicolon.csv", "")
+    assert(used == ";" && comma && len(rows) > 2, "preview")
+    rows2, used2, _ := csv_peek("test/samples/budget-semicolon.csv", ",")
+    assert(used2 == ",", "preview with another separator")
+    test_summary()
+}
