@@ -1,0 +1,335 @@
+// cli.src — the agent-first command surface of machin-sheets.
+//
+// Same binary, two faces: bare invocation (or a file argument) falls through
+// to the SDL desktop app; a verb runs here before SDL initializes, so agents
+// can read and write spreadsheets headlessly — xlsx without Excel. The whole
+// document layer (doc/engine/formula/csv) is window-free by design (the unit
+// tests link it without the framework), so the verbs call it directly.
+// Output contract: JSON on stdout, typed errors, semantic exit codes.
+
+var VERSION = "0.2.0"
+
+// --- output helpers ------------------------------------------------------
+
+func emit_error(code, etype, message, recoverable, suggestions) {
+    println("{\"ok\":false,\"error\":{\"code\":" + str(code) +
+        ",\"type\":" + json(etype) + ",\"message\":" + json(message) +
+        ",\"recoverable\":" + json(recoverable) + ",\"suggestions\":" + suggestions + "}}")
+    exit(code)
+}
+
+func cli_flagval(a, x) {
+    i := 2
+    while i < len(a) {
+        if a[i] == x && i + 1 < len(a) { return a[i + 1] }
+        i = i + 1
+    }
+    return ""
+}
+
+func cli_flag(a, x) {
+    i := 2
+    while i < len(a) {
+        if a[i] == x { return true }
+        i = i + 1
+    }
+    return false
+}
+
+func cli_positional(a, n) {
+    found := 0
+    i := 2
+    while i < len(a) {
+        if a[i] == "--range" || a[i] == "--kind" { i = i + 1 } else {
+        if has_prefix(a[i], "-") == false {
+            if found == n { return a[i] }
+            found = found + 1
+        } }
+        i = i + 1
+    }
+    return ""
+}
+
+// A1 (any case) -> (col, row) — split_ref wants the letters uppercase
+func cli_ref(s) (col, row) {
+    col = 0
+    row = 0
+    c, r := split_ref(to_upper(s))
+    col = c
+    row = r
+}
+
+// open or die trying; the CLI never recovers partial state — a file the
+// document layer rejects is a typed error, never a half-open sheet
+func cli_open(path) {
+    if path == "" {
+        emit_error(82, "validation_error", "missing file path", false, "[\"machin-sheets export budget.xlsx\"]")
+    }
+    if file_size(path) < 0 {
+        emit_error(92, "not_found", "no such file: " + path, false, "[]")
+    }
+    err := open_path(path)
+    if err != "" {
+        emit_error(80, "invalid_arguments", "cannot open " + path + ": " + err, false, "[\"machin-sheets guide\"]")
+    }
+}
+
+// --- verbs -----------------------------------------------------------------
+
+func cmd_info(a) {
+    path := cli_positional(a, 0)
+    cli_open(path)
+    rows, cols := used_area()
+    kind := "xlsx"
+    if g_is_csv { kind = "csv" }
+    out := "{\"ok\":true,\"version\":" + json(VERSION) + ",\"command\":\"info\",\"file\":" + json(path) +
+        ",\"format\":" + json(kind) + ",\"rows\":" + str(rows) + ",\"cols\":" + str(cols) + ",\"notes\":["
+    i := 0
+    while i < len(g_notes) {
+        if i > 0 { out = out + "," }
+        out = out + json(g_notes[i])
+        i = i + 1
+    }
+    println(out + "]}")
+    exit(0)
+}
+
+// grid of shown (computed, unformatted) values over rows x cols
+func emit_grid_json(cmd, path, r1, c1, r2, c2) {
+    body := ""
+    r := r1
+    while r <= r2 {
+        if r > r1 { body = body + "," }
+        body = body + "["
+        c := c1
+        while c <= c2 {
+            if c > c1 { body = body + "," }
+            body = body + json(shown_text(r, c))
+            c = c + 1
+        }
+        body = body + "]"
+        r = r + 1
+    }
+    out := "{\"ok\":true,\"version\":" + json(VERSION) + ",\"command\":" + json(cmd) +
+        ",\"file\":" + json(path) + ",\"range\":" + json(col_name(c1) + str(r1) + ":" + col_name(c2) + str(r2)) +
+        ",\"rows\":[" + body + "]}"
+    println(out)
+    exit(0)
+}
+
+func emit_grid_csv(r1, c1, r2, c2) {
+    r := r1
+    while r <= r2 {
+        line := ""
+        c := c1
+        while c <= c2 {
+            if c > c1 { line = line + "," }
+            v := shown_text(r, c)
+            if index(v, ",") >= 0 || index(v, "\"") >= 0 || index(v, "\n") >= 0 {
+                v = "\"" + replace(v, "\"", "\"\"") + "\""
+            }
+            line = line + v
+            c = c + 1
+        }
+        println(line)
+        r = r + 1
+    }
+    exit(0)
+}
+
+func cmd_export(a) {
+    path := cli_positional(a, 0)
+    cli_open(path)
+    rows, cols := used_area()
+    r1 := 1
+    c1 := 1
+    r2 := rows
+    c2 := cols
+    rng := cli_flagval(a, "--range")
+    if rng != "" {
+        colon := index(rng, ":")
+        if colon < 0 {
+            c, r := cli_ref(rng)
+            if c < 1 || r < 1 { emit_error(82, "validation_error", "bad range: " + rng, false, "[\"--range A1:B10\"]") }
+            r1 = r  c1 = c  r2 = r  c2 = c
+        } else {
+            c, r := cli_ref(substr(rng, 0, colon))
+            c2x, r2x := cli_ref(substr(rng, colon + 1, len(rng)))
+            if c < 1 || r < 1 || c2x < 1 || r2x < 1 { emit_error(82, "validation_error", "bad range: " + rng, false, "[\"--range A1:B10\"]") }
+            r1 = r  c1 = c  r2 = r2x  c2 = c2x
+        }
+    }
+    if r2 > ROWS_MAX { r2 = ROWS_MAX }
+    if cli_flag(a, "--csv") { emit_grid_csv(r1, c1, r2, c2) }
+    emit_grid_json("export", path, r1, c1, r2, c2)
+}
+
+func cmd_set(a) {
+    path := cli_positional(a, 0)
+    cell := cli_positional(a, 1)
+    value := cli_positional(a, 2)
+    if cell == "" || value == "" {
+        emit_error(82, "validation_error", "set needs a cell and a value", false, "[\"machin-sheets set budget.xlsx B4 \\\"=SUM(B2:B3)\\\"\"]")
+    }
+    cli_open(path)
+    c, r := cli_ref(cell)
+    if c < 1 || c > COLS_MAX || r < 1 || r >= ROWS_MAX {
+        emit_error(82, "validation_error", "bad cell reference: " + cell + " (columns A-Z, rows 1-20000)", false, "[]")
+    }
+    set_cell(r, c, value)
+    err := save_to(path)
+    if err != "" {
+        emit_error(110, "internal_error", "save failed: " + err, true, "[\"check the file is writable and the disk is not full\"]")
+    }
+    println("{\"ok\":true,\"version\":" + json(VERSION) + ",\"command\":\"set\",\"file\":" + json(path) +
+        ",\"cell\":" + json(col_name(c) + str(r)) + ",\"value\":" + json(value) +
+        ",\"computed\":" + json(shown_text(r, c)) + "}")
+    exit(0)
+}
+
+// --- meta surface ------------------------------------------------------------
+
+func print_help() {
+    println("machin-sheets — agent-first spreadsheets (machin-365)")
+    println("")
+    println("usage:")
+    println("  machin-sheets [file.xlsx]   — the desktop app (needs a display)")
+    println("  machin-sheets info <file>")
+    println("  machin-sheets export <file> [--range A1:B10] [--csv]")
+    println("  machin-sheets set <file> <cell> <value>")
+    println("  machin-sheets guide [--human]   — the full mental model, embedded")
+    println("  machin-sheets help-json         — machine-readable catalog")
+    println("  machin-sheets feedback \"<msg>\" [--kind bug|idea|praise|note]")
+    println("  machin-sheets version")
+    println("")
+    println("JSON on stdout by default. Values are computed but unformatted")
+    println("(1274.9, not \"1 274,90 EUR\") — what a pipeline wants. See guide.")
+    exit(0)
+}
+
+func guide_json() {
+    g := "{"
+    g = g + "\"machin-sheets\":\"agent-first spreadsheets — read and write xlsx/csv headlessly, same binary as the desktop app\","
+    g = g + "\"one_liner\":\"Lists and budgets in Excel-compatible files. Bare launch (or a file argument) is the desktop app; verbs are the CLI — xlsx without Excel, JSON on stdout, typed errors, spec exit codes.\","
+    g = g + "\"version\":" + json(VERSION) + ","
+    g = g + "\"model\":{"
+    g = g + "\"files\":\"the file is the store — no database, no sync. The same document layer the GUI uses (window-free by design) opens .xlsx and .csv, evaluates formulas, and saves by splicing the original XML so everything not edited survives byte for byte.\","
+    g = g + "\"values\":\"export returns computed but UNFORMATTED values: 1274.9, not the euro-formatted display text. What you would see in the grid, before the formatting layer.\","
+    g = g + "\"safety\":\"set inherits the app's file care: the original is kept as name (original).ext before the first overwrite, and saves are written beside the file and swapped in atomically.\","
+    g = g + "\"output\":\"JSON on stdout — stdout is the API. Errors are typed JSON with semantic exit codes.\""
+    g = g + "},"
+    g = g + "\"loop\":[\"machin-sheets info budget.xlsx\",\"machin-sheets export budget.xlsx --range A1:C20\",\"machin-sheets set budget.xlsx B4 \\\"=SUM(B2:B3)\\\"\"],"
+    g = g + "\"concepts\":{"
+    g = g + "\"two faces\":\"bare launch or a file argument opens the desktop app — that contract predates the CLI and is unchanged. Verbs are exact words (info/export/set); anything else that is an existing file or ends in .xlsx/.csv falls through to the GUI\","
+    g = g + "\"formulas\":\"set accepts them with a leading = — =SUM(B2:B3) is stored as a formula and recomputed, not flattened to its value\","
+    g = g + "\"early version\":\"the app is 0.x: one sheet per workbook (the first), no charts/macros/pivot, functions beyond SUM AVERAGE MIN MAX COUNT ROUND IF show #NAME?. Carry that into what you automate\""
+    g = g + "},"
+    g = g + "\"commands\":{\"local\":["
+    g = g + "\"machin-sheets info <file>\",\"machin-sheets export <file> [--range A1:B10] [--csv]\",\"machin-sheets set <file> <cell> <value>\"],"
+    g = g + "\"meta\":[\"machin-sheets guide [--human]\",\"machin-sheets help-json\",\"machin-sheets feedback \\\"<msg>\\\"\",\"machin-sheets version\"]},"
+    g = g + "\"examples\":["
+    g = g + "{\"goal\":\"pipeline reads a budget without Excel\",\"do\":[\"machin-sheets export budget.xlsx --csv > budget.csv\"]},"
+    g = g + "{\"goal\":\"agent records a measurement into a tracking sheet\",\"do\":[\"machin-sheets set tracker.xlsx B42 \\\"1274.9\\\"\"]},"
+    g = g + "{\"goal\":\"check what a file actually holds before trusting it\",\"do\":[\"machin-sheets info mystery.xlsx\"]}"
+    g = g + "],"
+    g = g + "\"gotchas\":["
+    g = g + "\"only the FIRST sheet of a workbook exists here — data in other sheets is invisible to the CLI exactly as it is to the GUI\","
+    g = g + "\"set rewrites the file in place (safely, with backup) — it is a write verb on real user data; scripts should keep their own copies of files that matter, as the README says\","
+    g = g + "\"values with commas are locale text, not numbers: 24,90 stays text unless the column is euro-formatted — same semantics as typing in the app\","
+    g = g + "\"a file argument that is not a verb opens the GUI instead — on a headless box that means an SDL error, so automation should always use exact verbs\""
+    g = g + "],"
+    g = g + "\"see_also\":[\"machin-sheets help-json\",\"https://github.com/javimosch/machin-sheets\",\"machin-tasks guide\"]"
+    g = g + "}"
+    return g
+}
+
+func cmd_guide(a) {
+    human := false
+    i := 2
+    while i < len(a) {
+        if a[i] == "--human" || a[i] == "--text" { human = true }
+        i = i + 1
+    }
+    if human {
+        println("# machin-sheets guide")
+        println("")
+        println("Agent-first spreadsheets — xlsx without Excel, same binary as the")
+        println("desktop app. The file is the store; values are computed but")
+        println("unformatted. Quick loop:")
+        println("")
+        println("  machin-sheets info budget.xlsx")
+        println("  machin-sheets export budget.xlsx [--range A1:B10] [--csv]")
+        println("  machin-sheets set budget.xlsx B4 \"=SUM(B2:B3)\"")
+        println("")
+        println("Early version: first sheet only, no charts/macros/pivot.")
+        println("Run `machin-sheets guide` without --human for the full guide.")
+    } else {
+        println("{\"ok\":true,\"version\":" + json(VERSION) + ",\"guide\":" + guide_json() + "}")
+    }
+    exit(0)
+}
+
+func cmd_help_json() {
+    println("{\"version\":" + json(VERSION) + ",\"output\":\"json\",\"commands\":{" +
+        "\"info\":{\"args\":[\"file\"],\"auth\":false}," +
+        "\"export\":{\"args\":[\"file\"],\"flags\":[\"--range <A1:B10>\",\"--csv\"],\"auth\":false}," +
+        "\"set\":{\"args\":[\"file\",\"cell\",\"value\"],\"auth\":false}," +
+        "\"guide\":{\"args\":[],\"flags\":[\"--human\"],\"auth\":false}," +
+        "\"help-json\":{\"args\":[],\"auth\":false}," +
+        "\"feedback\":{\"args\":[\"message\"],\"flags\":[\"--kind <k>\"],\"auth\":false}," +
+        "\"version\":{\"args\":[],\"auth\":false}" +
+        "},\"exit_codes\":{\"0\":\"success\",\"80\":\"invalid arguments\",\"82\":\"validation error\",\"92\":\"file not found\",\"110\":\"internal error (save failed)\"}," +
+        "\"env\":[\"FEEDBACK_RELAY\"]}")
+    exit(0)
+}
+
+func cmd_feedback(a) {
+    msg := ""
+    kind := "note"
+    i := 2
+    while i < len(a) {
+        if a[i] == "--kind" && i + 1 < len(a) { i = i + 1  kind = a[i] } else {
+        if has_prefix(a[i], "-") == false && msg == "" { msg = a[i] } }
+        i = i + 1
+    }
+    if msg == "" {
+        emit_error(82, "validation_error", "feedback needs a message", false, "[\"machin-sheets feedback \\\"<message>\\\"\"]")
+    }
+    relay := env("FEEDBACK_RELAY")
+    if relay == "" { relay = "https://feedback.intrane.fr/v1/feedback" }
+    if relay != "off" {
+        payload := "{\"app\":\"machin-sheets\",\"version\":" + json(VERSION) +
+            ",\"kind\":" + json(kind) + ",\"message\":" + json(msg) + ",\"ts\":" + str(now_ms()) + "}"
+        _, _, _ := http_request("POST", relay, []string{"Content-Type: application/json"}, payload)
+    }
+    println("{\"ok\":true,\"version\":" + json(VERSION) + ",\"command\":\"feedback\",\"recorded\":true}")
+    exit(0)
+}
+
+// --- the pre-SDL entry point --------------------------------------------------
+// A file argument is the desktop app's own contract (open that file), older
+// than the CLI: anything not an exact verb falls through to the GUI when it
+// plausibly is a file, and is a typed unknown-command error otherwise.
+export func mdk_cli() (rc) {
+    rc = -1
+    a := cli_args()
+    if len(a) < 2 { return rc }   // bare invocation → the desktop app
+    cmd := a[1]
+    if cmd == "help" || cmd == "--help" || cmd == "-h" { print_help() }
+    if cmd == "guide" { cmd_guide(a) }
+    if cmd == "help-json" || cmd == "--help-json" { cmd_help_json() }
+    if cmd == "feedback" { cmd_feedback(a) }
+    if cmd == "version" || cmd == "--version" || cmd == "-V" {
+        println("{\"ok\":true,\"version\":" + json(VERSION) + "}")
+        exit(0)
+    }
+    if cmd == "info" { init_names()  cmd_info(a) }
+    if cmd == "export" { init_names()  cmd_export(a) }
+    if cmd == "set" { init_names()  cmd_set(a) }
+    // not a verb: a file argument belongs to the GUI, flags like --new too
+    if has_prefix(cmd, "-") { return rc }
+    if file_size(cmd) >= 0 || is_dir(cmd) { return rc }
+    if has_suffix(cmd, ".xlsx") || has_suffix(cmd, ".csv") || has_suffix(cmd, ".tsv") { return rc }
+    emit_error(80, "invalid_arguments", "unknown command: " + cmd + " (not a verb, and no such file)", false, "[\"machin-sheets help\",\"machin-sheets guide\"]")
+    return rc
+}

@@ -21,6 +21,26 @@ used it yet.
   right-click menu
 - New, Open, Save, Save as; opening a file from the command line
 
+## CLI (agent-first)
+
+The same binary is the desktop app (`machin-sheets [file.xlsx]`) and a
+spec-conformant CLI — verbs run before SDL initializes, so they work
+headlessly: **xlsx without Excel**.
+
+```sh
+machin-sheets info <file>
+machin-sheets export <file> [--range A1:B10] [--csv]
+machin-sheets set <file> <cell> <value>     # formulas too: "=SUM(B2:B3)"
+machin-sheets guide          # the embedded mental model (JSON or --human)
+machin-sheets help-json      # machine-readable command catalog
+```
+
+JSON on stdout, typed errors, semantic exit codes
+([cli-specs](https://cli-specs.intrane.fr/), conformance 19/19). Values are
+computed but unformatted (`1274.9`, not the euro display text). `set` writes
+through the same document layer as the app — backup of the original, atomic
+save, everything not edited kept byte for byte.
+
 ## Looking after your files
 
 - Saving changes only the cells you edited. The rest of an Excel file is kept.

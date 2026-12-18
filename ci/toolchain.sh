@@ -5,7 +5,7 @@
 # from a pinned commit. Usage: ci/toolchain.sh <dir>   (needs Go and git)
 set -euo pipefail
 MACHIN_REV=dfca17332f15d495073f77f4a1b61fc0aa21fd6d
-DESKTOP_REV=66ff3cfea9e06ec846037722a49105fed0d5fdd6
+DESKTOP_REV=dfc453ce56d04892590f2c7923d980fdbda44216
 dir="$(mkdir -p "${1:?usage: ci/toolchain.sh <dir>}" && cd "$1" && pwd)"
 fetch() { # repo rev target
     git init -q "$3"
