@@ -7,7 +7,7 @@
 // tests link it without the framework), so the verbs call it directly.
 // Output contract: JSON on stdout, typed errors, semantic exit codes.
 
-var VERSION = "0.2.0"
+var VERSION = "0.2.1"
 
 // --- output helpers ------------------------------------------------------
 
